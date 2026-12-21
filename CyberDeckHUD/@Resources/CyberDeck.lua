@@ -11,8 +11,8 @@ local ZCOL = {
   {255,46,46},    -- 5 red
 }
 local COL = {"46,120,255", "44,201,255", "55,224,58", "255,170,0", "255,46,46"}
-local NEUTRAL_FILL = "13,19,26,230"
-local NEUTRAL_STROKE = "30,44,58,255"
+local NEUTRAL_FILL = "13,19,26,236"
+local NEUTRAL_STROKE = "34,48,62,255"
 local T_LOAD = {20,45,70,90}
 local T_TEMP = {40,60,75,90}
 local T_PING = {20,50,100,150}
@@ -40,6 +40,11 @@ local lastPwrRaw = nil
 local lastPwrRun = -100
 local pwrEvery = 8
 local pwrTriggers = 0
+-- Windows GPU counters fallback (Intel/AMD iGPU when nvidia-smi is absent)
+local winGpu = nil
+local winGpuTried = 0
+local winGpuEvery = 8
+local lastWinRun = -100
 
 local HIST_N = 18
 local HIST_STEP = 2
@@ -137,9 +142,10 @@ local function setTile(id, text, sub, pct, zone)
   local col, fill, stroke, w
   if active then
     col = COL[zone]
-    -- stronger tint for the red alarm zone
-    fill = tint(zone, zone == 5 and 0.32 or 0.15)
-    stroke = col .. (zone == 5 and ",255" or ",170")
+    -- same tint strength for every zone so all tiles look equally weighted;
+    -- red alarm is only slightly stronger, border a bit brighter
+    fill = tint(zone, zone == 5 and 0.24 or 0.16)
+    stroke = col .. (zone == 5 and ",255" or ",200")
     w = math.floor(BARW * clamp(pct or 0, 0, 100) / 100 + 0.5)
     if w < 0 then w = 0 end
   else
@@ -157,20 +163,20 @@ local function setTile(id, text, sub, pct, zone)
 
   local vcol = "235,243,250"
   if not active then
-    vcol = "110,130,146"
+    vcol = "125,145,160"
   elseif zone == 5 then
-    vcol = "255,150,150"
+    vcol = "255,190,190"
   end
   setOpt("v" .. id, "FontColor", vcol)
-  setOpt("s" .. id, "FontColor", active and "170,196,214" or "95,115,132")
+  setOpt("s" .. id, "FontColor", active and "170,196,214" or "115,135,150")
 end
 
 local function updateCores()
   local avg = clamp(num("mCPU") or 0, 0, 100)
   local za = zoneOf(avg, T_LOAD)
   setOpt("bCORES", "Shape",
-    "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. tint(za, 0.15) ..
-    " | StrokeWidth 1 | Stroke Color " .. COL[za] .. ",170")
+    "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. tint(za, 0.16) ..
+    " | StrokeWidth 1 | Stroke Color " .. COL[za] .. ",200")
   setOpt("dCORES", "Shape", "Rectangle 0,6,2,40,1 | Fill Color " .. COL[za])
   setOpt("vCORES", "FontColor", "235,243,250")
   for i = 0, 3 do
@@ -268,6 +274,51 @@ local function pollSmiPwr(now)
   if pwrAvg == nil and pwrTriggers >= 3 then
     pwrEvery = 60
   end
+end
+
+-- Windows GPU counters fallback for Intel/AMD iGPU (used only when nvidia-smi gave nothing).
+-- mGpuWin runs a small PowerShell one-liner that sums GPU Engine utilization per engine type
+-- and returns the maximum (the same idea as Task Manager's GPU utilization).
+local function pollWinGpu(now)
+  local ms = SKIN:GetMeasure("mGpuWin")
+  if not ms then return end
+  if smi ~= nil then return end
+  if now - lastWinRun >= winGpuEvery then
+    lastWinRun = now
+    winGpuTried = winGpuTried + 1
+    SKIN:Bang("!CommandMeasure", "mGpuWin", "Run")
+  end
+  local raw = ms:GetStringValue() or ""
+  local v = tonumber((trim(raw):gsub(",", ".")))
+  if v ~= nil then
+    winGpu = clamp(v, 0, 100)
+    winGpuEvery = 8
+  elseif winGpu == nil and winGpuTried >= 3 then
+    winGpuEvery = 60
+  end
+end
+
+-- Short adapter label from the registry DriverDesc (HKLM ...\0000\DriverDesc).
+local function gpuNameLabel()
+  local m = SKIN:GetMeasure("mGpuName")
+  local s = ""
+  if m then s = trim(m:GetStringValue() or "") end
+  s = s:gsub("%(R%)", ""):gsub("%(TM%)", ""):gsub("%s+", " ")
+  s = trim(s)
+  if s == "" then return "WINDOWS GPU" end
+  if s:match("Intel") then
+    local model = s:gsub("^Intel%s*", ""):gsub("^Graphics%s*", ""):gsub("^UHD%s*", "UHD "):gsub("^HD%s*", "HD ")
+    model = trim(model)
+    if model == "" or model == "Graphics" then return "INTEL IGPU" end
+    local lbl = "INTEL " .. model
+    if #lbl > 18 then lbl = lbl:sub(1, 18) end
+    return lbl:upper()
+  end
+  if s:match("AMD") or s:match("Radeon") then return "AMD GPU" end
+  if s:match("NVIDIA") then return "NVIDIA GPU" end
+  local lbl = s:upper()
+  if #lbl > 16 then lbl = lbl:sub(1, 16) end
+  return lbl
 end
 
 -- ---------------------------------------------------------------------------
@@ -422,6 +473,10 @@ function Initialize()
   lastPwrRun = -100
   pwrEvery = 8
   pwrTriggers = 0
+  winGpu = nil
+  winGpuTried = 0
+  winGpuEvery = 8
+  lastWinRun = -100
   lastSample = -100
   for _, name in ipairs(HIST_ORDER) do hist[name].buf = {} end
 end
@@ -430,6 +485,7 @@ function Update()
   local now = os.time()
   pollSmi(now)
   pollSmiPwr(now)
+  pollWinGpu(now)
 
   -- CPU
   local curCpu = clamp(num("mCPU") or 0, 0, 100)
@@ -496,9 +552,9 @@ function Update()
 
     if smi.fan ~= nil then
       local fp = clamp(smi.fan, 0, 100)
-      setTile("FAN", f0(fp) .. "%", "GPU FAN", fp, zoneOf(fp, T_LOAD))
+      setTile("FAN", f0(fp) .. "%", "SPEED", fp, zoneOf(fp, T_LOAD))
     else
-      setTile("FAN", "n/a", "GPU FAN", 0, 0)
+      setTile("FAN", "n/a", "SPEED", 0, 0)
     end
 
     local plim = smi.pwrLimit or CFG.PwrMax
@@ -506,18 +562,35 @@ function Update()
     if pwr == nil then pwr = pwrAvg end  -- Power Samples Avg (power.draw is [N/A] on GTX 1050 Ti)
     if pwr ~= nil and pwr > 0 then
       local pp = clamp(pwr / plim * 100, 0, 100)
-      setTile("PWR", f0(pwr) .. "W", "of " .. f0(plim) .. "W LIMIT", pp, zoneOf(pp, T_LOAD))
+      setTile("PWR", f0(pwr) .. "W", "of " .. f0(plim) .. "W / " .. f0(pp) .. "%", pp, zoneOf(pp, T_LOAD))
     else
       setTile("PWR", "n/a", "LIMIT " .. f0(plim) .. "W", 0, 0)
     end
   else
-    local no = "NO SMI"
-    setTile("GPU", "n/a", no, 0, 0)
-    setTile("GTMP", "n/a", no, 0, 0)
-    setTile("GCLK", "n/a", no, 0, 0)
-    setTile("GMEM", "n/a", no, 0, 0)
-    setTile("FAN", "n/a", no, 0, 0)
-    setTile("PWR", "n/a", no, 0, 0)
+    -- Fallback: Windows GPU performance counters (Intel/AMD integrated graphics, no nvidia-smi)
+    local label = gpuNameLabel()
+    if winGpu ~= nil then
+      curGpu = winGpu
+      setTile("GPU", f0(winGpu) .. "%", label, winGpu, zoneOf(winGpu, T_LOAD))
+    else
+      setTile("GPU", "n/a", label, 0, 0)
+    end
+
+    local memUsed = num("mGpuMemWin") or 0
+    local rt0 = num("mRamTotal") or 0
+    local memLimit = rt0 > 0 and rt0 / 2 or 0   -- Windows shared GPU memory is about half of RAM
+    if memUsed > 0 and memLimit > 0 then
+      local pct = clamp(memUsed / memLimit * 100, 0, 100)
+      setTile("GMEM", string.format("%.1fG", memUsed / 1073741824),
+        string.format("of %.1fG / %s%%", memLimit / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
+    else
+      setTile("GMEM", "n/a", label, 0, 0)
+    end
+
+    setTile("GTMP", "n/a", "NO SENSOR", 0, 0)
+    setTile("GCLK", "n/a", "NO SENSOR", 0, 0)
+    setTile("FAN", "n/a", "NO SENSOR", 0, 0)
+    setTile("PWR", "n/a", "NO SENSOR", 0, 0)
   end
 
   -- RAM / SWAP
@@ -537,8 +610,9 @@ function Update()
   if st > 0 then
     local su = st - sf
     local pct = clamp(su / st * 100, 0, 100)
-    setTile("SWAP", f0(pct) .. "%",
-      string.format("%.1fG of %.1fG", su / 1073741824, st / 1073741824), pct, zoneOf(pct, T_LOAD))
+    -- same "used GB / of total / %" layout as RAM and GPU VRAM
+    setTile("SWAP", string.format("%.1fG", su / 1073741824),
+      string.format("of %.1fG / %s%%", st / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
   else
     setTile("SWAP", "n/a", "NO PAGEFILE", 0, 0)
   end
@@ -601,7 +675,11 @@ function Update()
   updateDrives()
 
   -- Footer: data source status
-  setOpt("tStatus", "Text", "SRC: RAINMETER + NVIDIA-SMI | GPU SMI " .. ((smi ~= nil) and "OK" or "--"))
+  local gpuSrc
+  if smi ~= nil then gpuSrc = "GPU SMI OK"
+  elseif winGpu ~= nil then gpuSrc = "GPU WDDM OK"
+  else gpuSrc = "GPU --" end
+  setOpt("tStatus", "Text", "SRC: RAINMETER | " .. gpuSrc)
 
   SKIN:Bang("!UpdateMeter", "*")
   SKIN:Bang("!Redraw")
