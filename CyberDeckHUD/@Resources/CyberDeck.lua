@@ -35,6 +35,23 @@ local lastRaw = nil
 local lastSmiRun = -100
 local smiEvery = 3
 local smiTriggers = 0
+local pwrAvg = nil
+local lastPwrRaw = nil
+local lastPwrRun = -100
+local pwrEvery = 8
+local pwrTriggers = 0
+
+local HIST_N = 18
+local HIST_STEP = 2
+local HIST_H = 16
+local HIST_ORDER = {"CPU", "GPU", "RAM", "NET"}
+local hist = {
+  CPU = { buf = {}, meter = "hsCPU", val = "hvCPU" },
+  GPU = { buf = {}, meter = "hsGPU", val = "hvGPU" },
+  RAM = { buf = {}, meter = "hsRAM", val = "hvRAM" },
+  NET = { buf = {}, meter = "hsNET", val = "hvNET" },
+}
+local lastSample = -100
 
 local function trim(s)
   if s == nil then return "" end
@@ -222,6 +239,90 @@ local function pollSmi(now)
   end
 end
 
+-- GPU power: query API gives [N/A] on some cards (GTX 1050 Ti), but the detailed
+-- "-q -d POWER" output has "Power Samples ... Avg : 39.99 W". Runs every 8 s.
+local function parsePwrAvg(raw)
+  if raw == nil or raw == "" then return nil end
+  local v = raw:match("Power Samples.-Avg%s*:%s*([%d%.]+)")
+  return tonumber(v)
+end
+
+local function pollSmiPwr(now)
+  local ms = SKIN:GetMeasure("mSmiPwr")
+  if not ms then return end
+  if smi == nil then return end
+  if now - lastPwrRun >= pwrEvery then
+    lastPwrRun = now
+    pwrTriggers = pwrTriggers + 1
+    SKIN:Bang("!CommandMeasure", "mSmiPwr", "Run")
+  end
+  local raw = ms:GetStringValue() or ""
+  if raw ~= lastPwrRaw then
+    lastPwrRaw = raw
+    local v = parsePwrAvg(raw)
+    if v then
+      pwrAvg = v
+      pwrEvery = 8
+    end
+  end
+  if pwrAvg == nil and pwrTriggers >= 3 then
+    pwrEvery = 60
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- History sparklines (18 bars x 16 px, one sample per 2 s = 36 s window)
+-- ---------------------------------------------------------------------------
+
+local function fmtMbit(mb)
+  if mb >= 100 then return string.format("%.0fM", mb) end
+  if mb >= 10 then return string.format("%.1fM", mb) end
+  if mb >= 1 then return string.format("%.2fM", mb) end
+  return string.format("%.0fK", mb * 1000)
+end
+
+local function pushHist(name, v)
+  local b = hist[name].buf
+  b[#b + 1] = v
+  while #b > HIST_N do table.remove(b, 1) end
+end
+
+local function netHistMax()
+  local m = 10
+  for _, v in ipairs(hist.NET.buf) do
+    if v > m then m = v end
+  end
+  return m
+end
+
+local function redrawHist()
+  local netMax = netHistMax()
+  for _, name in ipairs(HIST_ORDER) do
+    local h = hist[name]
+    local buf = h.buf
+    local n = #buf
+    for p = 1, HIST_N do
+      local idx = n - (HIST_N - p)
+      local v = 0
+      if idx >= 1 then v = buf[idx] end
+      local pct
+      if name == "NET" then pct = clamp(v / netMax * 100, 0, 100)
+      else pct = clamp(v, 0, 100) end
+      local x = (p - 1) * 4
+      local shape
+      if pct <= 0 then
+        shape = "Rectangle " .. x .. "," .. (HIST_H - 1) .. ",3,1,0 | Fill Color 26,38,50"
+      else
+        local hp = math.floor(HIST_H * pct / 100 + 0.5)
+        if hp < 1 then hp = 1 end
+        local z = zoneOf(pct, T_LOAD)
+        shape = "Rectangle " .. x .. "," .. (HIST_H - hp) .. ",3," .. hp .. ",0 | Fill Color " .. COL[z]
+      end
+      setOpt(h.meter, "Shape" .. p, shape)
+    end
+  end
+end
+
 -- ---------------------------------------------------------------------------
 -- Drives strip
 -- ---------------------------------------------------------------------------
@@ -316,15 +417,23 @@ function Initialize()
   smi = nil
   smiEvery = 3
   smiTriggers = 0
+  pwrAvg = nil
+  lastPwrRaw = nil
+  lastPwrRun = -100
+  pwrEvery = 8
+  pwrTriggers = 0
+  lastSample = -100
+  for _, name in ipairs(HIST_ORDER) do hist[name].buf = {} end
 end
 
 function Update()
   local now = os.time()
   pollSmi(now)
+  pollSmiPwr(now)
 
   -- CPU
-  local cpu = clamp(num("mCPU") or 0, 0, 100)
-  setTile("CPU", f0(cpu) .. "%", CFG.Cores .. " CORES", cpu, zoneOf(cpu, T_LOAD))
+  local curCpu = clamp(num("mCPU") or 0, 0, 100)
+  setTile("CPU", f0(curCpu) .. "%", CFG.Cores .. " CORES", curCpu, zoneOf(curCpu, T_LOAD))
 
   -- CPU frequency: % Processor Performance * nominal (UsageMonitor Name=0,0 -> one core)
   local perf = num("mCpuPerf") or 0
@@ -346,10 +455,12 @@ function Update()
     busy, zoneOf(busy, T_LOAD))
 
   -- GPU via nvidia-smi only
+  local curGpu = nil
   if smi ~= nil then
     local gpuUse = smi.util
     if gpuUse ~= nil then
       gpuUse = clamp(gpuUse, 0, 100)
+      curGpu = gpuUse
       local nm = (smi.name ~= nil and smi.name ~= "" and smi.name) or "NVIDIA GPU"
       setTile("GPU", f0(gpuUse) .. "%", nm, gpuUse, zoneOf(gpuUse, T_LOAD))
     else
@@ -391,9 +502,11 @@ function Update()
     end
 
     local plim = smi.pwrLimit or CFG.PwrMax
-    if smi.pwr ~= nil and smi.pwr > 0 then
-      local pp = clamp(smi.pwr / plim * 100, 0, 100)
-      setTile("PWR", f0(smi.pwr) .. "W", "of " .. f0(plim) .. "W LIMIT", pp, zoneOf(pp, T_LOAD))
+    local pwr = smi.pwr
+    if pwr == nil then pwr = pwrAvg end  -- Power Samples Avg (power.draw is [N/A] on GTX 1050 Ti)
+    if pwr ~= nil and pwr > 0 then
+      local pp = clamp(pwr / plim * 100, 0, 100)
+      setTile("PWR", f0(pwr) .. "W", "of " .. f0(plim) .. "W LIMIT", pp, zoneOf(pp, T_LOAD))
     else
       setTile("PWR", "n/a", "LIMIT " .. f0(plim) .. "W", 0, 0)
     end
@@ -408,10 +521,12 @@ function Update()
   end
 
   -- RAM / SWAP
+  local curRamPct = 0
   local rt, rf = num("mRamTotal") or 0, num("mRamFree") or 0
   if rt > 0 then
     local ru = rt - rf
     local pct = clamp(ru / rt * 100, 0, 100)
+    curRamPct = pct
     setTile("RAM", string.format("%.1fG", ru / 1073741824),
       string.format("of %.1fG / %s%%", rt / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
   else
@@ -433,6 +548,7 @@ function Update()
   local nm = CFG.NetMaxMbit
   local nip = clamp(ni * 8 / 1048576 / nm * 100, 0, 100)
   local nop = clamp(no * 8 / 1048576 / nm * 100, 0, 100)
+  local curNetMbit = (ni + no) * 8 / 1048576
   setTile("NDOWN", fmtRate(ni), "MBIT/S", nip, zoneOf(nip, T_LOAD))
   setTile("NUP", fmtRate(no), "MBIT/S", nop, zoneOf(nop, T_LOAD))
 
@@ -454,6 +570,32 @@ function Update()
   if d > 0 then upTxt = d .. "d " .. pad2(h) .. "h"
   else upTxt = h .. "h " .. pad2(mi) .. "m" end
   setTile("UP", upTxt, "BOOT " .. os.date("%d.%m %H:%M", os.time() - up), 0, 2)
+
+  -- History sparklines: sample every 2 s, redraw bars; value labels update every tick
+  if now - lastSample >= HIST_STEP then
+    lastSample = now
+    pushHist("CPU", curCpu)
+    pushHist("GPU", curGpu or 0)
+    pushHist("RAM", curRamPct)
+    pushHist("NET", curNetMbit)
+    redrawHist()
+  end
+  local cz = zoneOf(curCpu, T_LOAD)
+  setOpt("hvCPU", "Text", f0(curCpu) .. "%")
+  setOpt("hvCPU", "FontColor", COL[cz])
+  if curGpu ~= nil then
+    setOpt("hvGPU", "Text", f0(curGpu) .. "%")
+    setOpt("hvGPU", "FontColor", COL[zoneOf(curGpu, T_LOAD)])
+  else
+    setOpt("hvGPU", "Text", "--")
+    setOpt("hvGPU", "FontColor", "110,130,146")
+  end
+  setOpt("hvRAM", "Text", f0(curRamPct) .. "%")
+  setOpt("hvRAM", "FontColor", COL[zoneOf(curRamPct, T_LOAD)])
+  local netMax = netHistMax()
+  local netZone = zoneOf(clamp(curNetMbit / netMax * 100, 0, 100), T_LOAD)
+  setOpt("hvNET", "Text", fmtMbit(curNetMbit))
+  setOpt("hvNET", "FontColor", COL[netZone])
 
   -- Drives strip
   updateDrives()
