@@ -1,0 +1,467 @@
+-- CyberDeck HUD v2.1 - controller (ASCII only)
+-- No HWiNFO: Rainmeter built-in measures, UsageMonitor, PingPlugin, nvidia-smi (RunCommand).
+-- Tiles are highlighted (fill + border) by their load zone.
+
+local DEG = string.char(176)
+local ZCOL = {
+  {46,120,255},   -- 1 blue
+  {44,201,255},   -- 2 cyan
+  {55,224,58},    -- 3 green
+  {255,170,0},    -- 4 amber
+  {255,46,46},    -- 5 red
+}
+local COL = {"46,120,255", "44,201,255", "55,224,58", "255,170,0", "255,46,46"}
+local NEUTRAL_FILL = "13,19,26,230"
+local NEUTRAL_STROKE = "30,44,58,255"
+local T_LOAD = {20,45,70,90}
+local T_TEMP = {40,60,75,90}
+local T_PING = {20,50,100,150}
+
+-- geometry (must match CyberDeck.ini)
+local TW, TH = 90, 52
+local BARW = 74
+
+local LETTERS = {"C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z"}
+local MAXSLOTS = 8
+local SLOT_X0, SLOT_W, SLOT_GAP = 15, 363, 3
+local SLOT_Y = 279
+local SLOT_TRACK_Y = 292
+local SLOT_FREE_Y = 296
+
+local CFG = {}
+local oc = {}
+local smi = nil
+local lastRaw = nil
+local lastSmiRun = -100
+local smiEvery = 3
+local smiTriggers = 0
+
+local function trim(s)
+  if s == nil then return "" end
+  return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function clamp(x, a, b)
+  if x < a then return a elseif x > b then return b end
+  return x
+end
+
+local function f0(v) return string.format("%d", math.floor(v + 0.5)) end
+local function pad2(n) return string.format("%02d", n) end
+
+local function zoneOf(v, thr)
+  local n = 1
+  for i, t in ipairs(thr) do
+    if v >= t then n = i + 1 end
+  end
+  return n
+end
+
+-- Calm zones for "more is better" metrics (clocks): blue -> cyan -> green, never alarm colors.
+local function zoneCalm(pct)
+  if pct < 20 then return 1 end
+  if pct < 45 then return 2 end
+  return 3
+end
+
+local function setOpt(meter, opt, val)
+  local k = meter .. "." .. opt
+  if oc[k] == val then return end
+  oc[k] = val
+  SKIN:Bang("!SetOption", meter, opt, val)
+end
+
+local function num(name)
+  local m = SKIN:GetMeasure(name)
+  if not m then return nil end
+  local v = m:GetValue()
+  if type(v) ~= "number" then v = tonumber(v) end
+  return v
+end
+
+local function getVar(name, default)
+  local v = SKIN:GetVariable(name)
+  if v == nil then return default end
+  -- strip inline comments and surrounding spaces (defensive: comments belong on their own lines)
+  v = v:gsub(";.*$", "")
+  v = trim(v)
+  if v == "" then return default end
+  return v
+end
+
+local function getNumVar(name, default)
+  local n = tonumber(getVar(name, tostring(default)))
+  if n == nil then return default end
+  return n
+end
+
+-- Mix zone color into the dark tile base for a tinted "glass" fill.
+local function tint(n, t)
+  local c = ZCOL[n]
+  local r = math.floor(13 * (1 - t) + c[1] * t + 0.5)
+  local g = math.floor(19 * (1 - t) + c[2] * t + 0.5)
+  local b = math.floor(26 * (1 - t) + c[3] * t + 0.5)
+  return r .. "," .. g .. "," .. b .. ",236"
+end
+
+-- ---------------------------------------------------------------------------
+-- Tile helpers
+-- ---------------------------------------------------------------------------
+
+-- Standard tile: highlighted background + accent strip + bottom bar.
+-- zone == 0 / nil -> inactive: neutral dark tile, dim value, no bar.
+local function setTile(id, text, sub, pct, zone)
+  text = text or ""
+  sub = sub or ""
+  setOpt("v" .. id, "Text", text)
+  setOpt("s" .. id, "Text", sub)
+
+  local active = zone ~= nil and zone > 0
+  local col, fill, stroke, w
+  if active then
+    col = COL[zone]
+    -- stronger tint for the red alarm zone
+    fill = tint(zone, zone == 5 and 0.32 or 0.15)
+    stroke = col .. (zone == 5 and ",255" or ",170")
+    w = math.floor(BARW * clamp(pct or 0, 0, 100) / 100 + 0.5)
+    if w < 0 then w = 0 end
+  else
+    col = "70,90,105"
+    fill = NEUTRAL_FILL
+    stroke = NEUTRAL_STROKE
+    w = 0
+  end
+
+  setOpt("b" .. id, "Shape",
+    "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. fill ..
+    " | StrokeWidth 1 | Stroke Color " .. stroke)
+  setOpt("d" .. id, "Shape", "Rectangle 0,6,2,40,1 | Fill Color " .. col)
+  setOpt("f" .. id, "Shape", "Rectangle 0,0," .. w .. ",2,1 | Fill Color " .. col)
+
+  local vcol = "235,243,250"
+  if not active then
+    vcol = "110,130,146"
+  elseif zone == 5 then
+    vcol = "255,150,150"
+  end
+  setOpt("v" .. id, "FontColor", vcol)
+  setOpt("s" .. id, "FontColor", active and "170,196,214" or "95,115,132")
+end
+
+local function updateCores()
+  local avg = clamp(num("mCPU") or 0, 0, 100)
+  local za = zoneOf(avg, T_LOAD)
+  setOpt("bCORES", "Shape",
+    "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. tint(za, 0.15) ..
+    " | StrokeWidth 1 | Stroke Color " .. COL[za] .. ",170")
+  setOpt("dCORES", "Shape", "Rectangle 0,6,2,40,1 | Fill Color " .. COL[za])
+  setOpt("vCORES", "FontColor", "235,243,250")
+  for i = 0, 3 do
+    local v = clamp(num("mCPU" .. i) or 0, 0, 100)
+    local z = zoneOf(v, T_LOAD)
+    local h = math.floor(20 * v / 100 + 0.5)
+    if h < 1 then h = 1 end
+    setOpt("cFil" .. i, "Shape",
+      "Rectangle 0," .. (20 - h) .. ",16," .. h .. ",1 | Fill Color " .. COL[z])
+    setOpt("cVal" .. i, "Text", f0(v))
+    setOpt("cVal" .. i, "FontColor", COL[z])
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- nvidia-smi (RunCommand) parsing
+-- ---------------------------------------------------------------------------
+
+local function parseSmi(raw)
+  if raw == nil then return nil end
+  raw = raw:gsub("[\r\n]+", " ")
+  if trim(raw) == "" then return nil end
+  local f = {}
+  for part in (raw .. ","):gmatch("(.-),") do
+    f[#f + 1] = trim(part)
+  end
+  if #f < 10 then return nil end
+  local function n(s)
+    if s == nil or s == "" or s:sub(1, 1) == "[" then return nil end
+    return tonumber(s)
+  end
+  local name = f[1]:gsub("^NVIDIA%s+", ""):gsub("^GeForce%s+", "")
+  return {
+    name = name,
+    temp = n(f[2]),
+    util = n(f[3]),
+    memUsed = n(f[4]),
+    memTotal = n(f[5]),
+    clkCur = n(f[6]),
+    clkMax = n(f[7]),
+    pwr = n(f[8]),
+    pwrLimit = n(f[9]),
+    fan = n(f[10]),
+  }
+end
+
+local function pollSmi(now)
+  local ms = SKIN:GetMeasure("mSmi")
+  if not ms then return end
+  if now - lastSmiRun >= smiEvery then
+    lastSmiRun = now
+    smiTriggers = smiTriggers + 1
+    SKIN:Bang("!CommandMeasure", "mSmi", "Run")
+  end
+  local raw = ms:GetStringValue() or ""
+  if raw ~= lastRaw then
+    lastRaw = raw
+    local p = parseSmi(raw)
+    if p then
+      smi = p
+      smiEvery = 3
+    end
+  end
+  if smi == nil and smiTriggers >= 4 then
+    smiEvery = 30
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Drives strip
+-- ---------------------------------------------------------------------------
+
+local function updateDrives()
+  local list = {}
+  local totalFree = 0
+  for _, L in ipairs(LETTERS) do
+    local total = num("mDrv" .. L .. "Total") or 0
+    if total > 0 then
+      local free = clamp(num("mDrv" .. L .. "Free") or 0, 0, total)
+      local used = total - free
+      local pct = used / total * 100
+      local freeG = free / 1073741824
+      totalFree = totalFree + freeG
+      list[#list + 1] = { L = L, pct = pct, freeG = freeG, zone = zoneOf(pct, T_LOAD) }
+    end
+  end
+  local n = #list
+  if n > MAXSLOTS then n = MAXSLOTS end
+  local sw = 49
+  if n > 0 then
+    sw = math.floor((SLOT_W - (n - 1) * SLOT_GAP) / n)
+    if sw > 56 then sw = 56 end
+  end
+  for i = 1, MAXSLOTS do
+    local ltr, pct, free, trk, fil = "dLtr" .. i, "dPct" .. i, "dFree" .. i, "dTrk" .. i, "dFil" .. i
+    if i <= n then
+      local d = list[i]
+      local sx = SLOT_X0 + (i - 1) * (sw + SLOT_GAP)
+      setOpt(ltr, "Hidden", "0"); setOpt(pct, "Hidden", "0"); setOpt(free, "Hidden", "0")
+      setOpt(trk, "Hidden", "0"); setOpt(fil, "Hidden", "0")
+      setOpt(ltr, "X", tostring(sx + 1))
+      setOpt(ltr, "Text", d.L .. ":")
+      setOpt(pct, "X", tostring(sx + sw))
+      setOpt(pct, "Text", f0(d.pct) .. "%")
+      setOpt(pct, "FontColor", COL[d.zone])
+      setOpt(free, "X", tostring(sx + 1))
+      setOpt(free, "Text", string.format("%.1fG FREE", d.freeG))
+      local bw = sw - 2
+      if bw < 2 then bw = 2 end
+      setOpt(trk, "X", tostring(sx + 1))
+      setOpt(trk, "Shape", "Rectangle 0,0," .. bw .. ",2,1 | Fill Color 28,40,52")
+      local fw = math.floor(bw * clamp(d.pct, 0, 100) / 100 + 0.5)
+      if fw < 1 then fw = 1 end
+      setOpt(fil, "X", tostring(sx + 1))
+      setOpt(fil, "Shape", "Rectangle 0,0," .. fw .. ",2,1 | Fill Color " .. COL[d.zone])
+    else
+      setOpt(ltr, "Hidden", "1"); setOpt(pct, "Hidden", "1"); setOpt(free, "Hidden", "1")
+      setOpt(trk, "Hidden", "1"); setOpt(fil, "Hidden", "1")
+    end
+  end
+  setOpt("dInfo", "Text", string.format("FREE %.1fG", totalFree))
+end
+
+local function fmtMBs(b)
+  b = b or 0
+  if b < 0 then b = 0 end
+  if b >= 1073741824 then return string.format("%.1fG", b / 1073741824) end
+  if b >= 1048576 then return string.format("%.1fM", b / 1048576) end
+  if b >= 1024 then return string.format("%.0fK", b / 1024) end
+  return "0"
+end
+
+local function fmtRate(bytes)
+  bytes = bytes or 0
+  if bytes < 0 then bytes = 0 end
+  local mb = bytes * 8 / 1048576
+  if mb >= 100 then return string.format("%.0fM", mb) end
+  if mb >= 1 then return string.format("%.1fM", mb) end
+  local kb = bytes * 8 / 1024
+  if kb >= 1 then return string.format("%.0fK", kb) end
+  return "0"
+end
+
+-- ---------------------------------------------------------------------------
+-- Main
+-- ---------------------------------------------------------------------------
+
+function Initialize()
+  CFG.NetMaxMbit    = getNumVar("NetMaxMbit", 1000)
+  CFG.CpuBaseMHz    = getNumVar("CpuBaseMHz", 3100)
+  CFG.CpuMaxMHz     = getNumVar("CpuMaxMHz", 3500)
+  CFG.Cores         = getNumVar("Cores", 4)
+  CFG.GpuClkMax     = getNumVar("GpuClkMax", 2000)
+  CFG.GpuMemTotalGB = getNumVar("GpuMemTotalGB", 4)
+  CFG.PwrMax        = getNumVar("PwrMax", 75)
+  CFG.GpuTempMax    = getNumVar("GpuTempMax", 100)
+  CFG.PingHost      = getVar("PingHost", "1.1.1.1")
+  lastSmiRun = -100
+  lastRaw = nil
+  smi = nil
+  smiEvery = 3
+  smiTriggers = 0
+end
+
+function Update()
+  local now = os.time()
+  pollSmi(now)
+
+  -- CPU
+  local cpu = clamp(num("mCPU") or 0, 0, 100)
+  setTile("CPU", f0(cpu) .. "%", CFG.Cores .. " CORES", cpu, zoneOf(cpu, T_LOAD))
+
+  -- CPU frequency: % Processor Performance * nominal (UsageMonitor Name=0,0 -> one core)
+  local perf = num("mCpuPerf") or 0
+  local mhz = perf > 0 and (perf / 100 * CFG.CpuBaseMHz) or 0
+  local cpuMaxTxt = string.format("MAX %.2fG", CFG.CpuMaxMHz / 1000)
+  if mhz > 0 then
+    local pct = clamp(mhz / CFG.CpuMaxMHz * 100, 0, 100)
+    setTile("FRQ", string.format("%.2fG", mhz / 1000), cpuMaxTxt, pct, zoneCalm(pct))
+  else
+    setTile("FRQ", "n/a", cpuMaxTxt, 0, 0)
+  end
+
+  updateCores()
+
+  -- Disk I/O tile (UsageMonitor PhysicalDisk _Total)
+  local busy = clamp(num("mDiskBusy") or 0, 0, 100)
+  local rd, wr = num("mDiskRead") or 0, num("mDiskWrite") or 0
+  setTile("IO", f0(busy) .. "%", "R" .. fmtMBs(rd) .. " W" .. fmtMBs(wr),
+    busy, zoneOf(busy, T_LOAD))
+
+  -- GPU via nvidia-smi only
+  if smi ~= nil then
+    local gpuUse = smi.util
+    if gpuUse ~= nil then
+      gpuUse = clamp(gpuUse, 0, 100)
+      local nm = (smi.name ~= nil and smi.name ~= "" and smi.name) or "NVIDIA GPU"
+      setTile("GPU", f0(gpuUse) .. "%", nm, gpuUse, zoneOf(gpuUse, T_LOAD))
+    else
+      setTile("GPU", "n/a", "NO GPU DATA", 0, 0)
+    end
+
+    if smi.temp ~= nil and smi.temp > 0 then
+      setTile("GTMP", f0(smi.temp) .. DEG .. "C", "CORE",
+        clamp(smi.temp / CFG.GpuTempMax * 100, 0, 100), zoneOf(smi.temp, T_TEMP))
+    else
+      setTile("GTMP", "n/a", "CORE", 0, 0)
+    end
+
+    if smi.clkCur ~= nil and smi.clkCur > 0 then
+      local cm = smi.clkMax or CFG.GpuClkMax
+      local pc = clamp(smi.clkCur / cm * 100, 0, 100)
+      setTile("GCLK", f0(smi.clkCur) .. "M", "MAX " .. f0(cm) .. "M", pc, zoneCalm(pc))
+    else
+      setTile("GCLK", "n/a", "NO DATA", 0, 0)
+    end
+
+    if smi.memUsed ~= nil and smi.memTotal ~= nil and smi.memTotal > 0 then
+      local pct = clamp(smi.memUsed / smi.memTotal * 100, 0, 100)
+      local usedTxt, totTxt
+      if smi.memUsed >= 1024 then usedTxt = string.format("%.1fG", smi.memUsed / 1024)
+      else usedTxt = f0(smi.memUsed) .. "M" end
+      if smi.memTotal >= 1024 then totTxt = string.format("%.1fG", smi.memTotal / 1024)
+      else totTxt = f0(smi.memTotal) .. "M" end
+      setTile("GMEM", usedTxt, "of " .. totTxt .. " / " .. f0(pct) .. "%", pct, zoneOf(pct, T_LOAD))
+    else
+      setTile("GMEM", "n/a", "NO DATA", 0, 0)
+    end
+
+    if smi.fan ~= nil then
+      local fp = clamp(smi.fan, 0, 100)
+      setTile("FAN", f0(fp) .. "%", "GPU FAN", fp, zoneOf(fp, T_LOAD))
+    else
+      setTile("FAN", "n/a", "GPU FAN", 0, 0)
+    end
+
+    local plim = smi.pwrLimit or CFG.PwrMax
+    if smi.pwr ~= nil and smi.pwr > 0 then
+      local pp = clamp(smi.pwr / plim * 100, 0, 100)
+      setTile("PWR", f0(smi.pwr) .. "W", "of " .. f0(plim) .. "W LIMIT", pp, zoneOf(pp, T_LOAD))
+    else
+      setTile("PWR", "n/a", "LIMIT " .. f0(plim) .. "W", 0, 0)
+    end
+  else
+    local no = "NO SMI"
+    setTile("GPU", "n/a", no, 0, 0)
+    setTile("GTMP", "n/a", no, 0, 0)
+    setTile("GCLK", "n/a", no, 0, 0)
+    setTile("GMEM", "n/a", no, 0, 0)
+    setTile("FAN", "n/a", no, 0, 0)
+    setTile("PWR", "n/a", no, 0, 0)
+  end
+
+  -- RAM / SWAP
+  local rt, rf = num("mRamTotal") or 0, num("mRamFree") or 0
+  if rt > 0 then
+    local ru = rt - rf
+    local pct = clamp(ru / rt * 100, 0, 100)
+    setTile("RAM", string.format("%.1fG", ru / 1073741824),
+      string.format("of %.1fG / %s%%", rt / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
+  else
+    setTile("RAM", "n/a", "NO DATA", 0, 0)
+  end
+
+  local st, sf = num("mSwapTotal") or 0, num("mSwapFree") or 0
+  if st > 0 then
+    local su = st - sf
+    local pct = clamp(su / st * 100, 0, 100)
+    setTile("SWAP", f0(pct) .. "%",
+      string.format("%.1fG of %.1fG", su / 1073741824, st / 1073741824), pct, zoneOf(pct, T_LOAD))
+  else
+    setTile("SWAP", "n/a", "NO PAGEFILE", 0, 0)
+  end
+
+  -- Network
+  local ni, no = num("mNetIn") or 0, num("mNetOut") or 0
+  local nm = CFG.NetMaxMbit
+  local nip = clamp(ni * 8 / 1048576 / nm * 100, 0, 100)
+  local nop = clamp(no * 8 / 1048576 / nm * 100, 0, 100)
+  setTile("NDOWN", fmtRate(ni), "MBIT/S", nip, zoneOf(nip, T_LOAD))
+  setTile("NUP", fmtRate(no), "MBIT/S", nop, zoneOf(nop, T_LOAD))
+
+  -- Ping (PingPlugin: round-trip ms; 30000 = timeout/failure)
+  local ping = num("mPing") or 0
+  if ping > 0 and ping < 30000 then
+    local pp = clamp(ping / 150 * 100, 0, 100)
+    setTile("PING", f0(ping) .. " ms", CFG.PingHost, pp, zoneOf(ping, T_PING))
+  else
+    setTile("PING", "OFF", CFG.PingHost .. " LOST", 100, 5)
+  end
+
+  -- Uptime
+  local up = num("mUptime") or 0
+  local d = math.floor(up / 86400)
+  local h = math.floor((up % 86400) / 3600)
+  local mi = math.floor((up % 3600) / 60)
+  local upTxt
+  if d > 0 then upTxt = d .. "d " .. pad2(h) .. "h"
+  else upTxt = h .. "h " .. pad2(mi) .. "m" end
+  setTile("UP", upTxt, "BOOT " .. os.date("%d.%m %H:%M", os.time() - up), 0, 2)
+
+  -- Drives strip
+  updateDrives()
+
+  -- Footer: data source status
+  setOpt("tStatus", "Text", "SRC: RAINMETER + NVIDIA-SMI | GPU SMI " .. ((smi ~= nil) and "OK" or "--"))
+
+  SKIN:Bang("!UpdateMeter", "*")
+  SKIN:Bang("!Redraw")
+  return 0
+end
