@@ -81,4 +81,32 @@ if ($bestPid -ne $null -and $bestVal -gt 0) {
     $out.Add(('GMEM|{0}|{1}' -f $nm, [Math]::Round($bestVal)))
 }
 
+# ---- Network: top process by ESTABLISHED external TCP connections ----
+# Windows does not expose per-process network throughput to a non-elevated process,
+# so the closest lightweight signal is who holds the most external TCP connections.
+$conns = @{}
+try {
+    $lines = & netstat.exe -ano -p tcp 2>$null
+    foreach ($line in $lines) {
+        if ([string]$line -match '^\s*TCP\s+(\S+)\s+(\S+)\s+ESTABLISHED\s+(\d+)\s*$') {
+            $remote = $Matches[2]
+            $procId = [int]$Matches[3]
+            if ($remote -match '^(127\.|0\.0\.0\.0:|\[::|\[::1\])') { continue }
+            $conns[$procId] = 1 + [int]$conns[$procId]
+        }
+    }
+} catch { }
+$bestPid = $null; $bestVal = 0
+foreach ($k in $conns.Keys) {
+    if ($conns[$k] -gt $bestVal) { $bestVal = $conns[$k]; $bestPid = $k }
+}
+if ($bestPid -ne $null -and $bestVal -gt 0) {
+    $nm = $names[[int]$bestPid]
+    if (-not $nm) {
+        $pr = Get-Process -Id $bestPid -ErrorAction SilentlyContinue
+        if ($pr) { $nm = $pr.ProcessName } else { $nm = 'pid ' + $bestPid }
+    }
+    $out.Add(('NET|{0}|{1}' -f $nm, $bestVal))
+}
+
 [Console]::Out.WriteLine(($out -join "`n"))

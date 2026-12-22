@@ -69,6 +69,7 @@ local HOVER_META = {
   GMEM = { tag = "TOP GPU VRAM", fmt = "bytes" },
   RAM  = { tag = "TOP RAM",      fmt = "bytes" },
   IO   = { tag = "TOP DISK IO",  fmt = "rate" },
+  NET  = { tag = "TOP NET / TCP CONN", fmt = "conn" },
 }
 -- tile -> resource metric: adjacent tiles reuse the same top process
 local TILE_TOP = {
@@ -77,6 +78,7 @@ local TILE_TOP = {
   GMEM = "GMEM",
   RAM = "RAM", SWAP = "RAM",
   IO = "IO",
+  NDOWN = "NET", NUP = "NET", PING = "NET",
 }
 local hoverId = nil
 local topData = {}
@@ -543,6 +545,7 @@ end
 local function topValueText(metric, val)
   if metric == "RAM" or metric == "GMEM" then return fmtBytes(val) end
   if metric == "IO" then return fmtByteRate(val) end
+  if metric == "NET" then return f0(val) .. " conn" end
   return f0(val) .. "%"
 end
 
