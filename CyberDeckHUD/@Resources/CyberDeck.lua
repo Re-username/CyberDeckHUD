@@ -26,9 +26,6 @@ local BARW = 54
 local LETTERS = {"C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z"}
 local MAXSLOTS = 8
 local SLOT_X0, SLOT_W, SLOT_GAP = 14, 270, 3
-local SLOT_Y = 279
-local SLOT_TRACK_Y = 292
-local SLOT_FREE_Y = 296
 
 -- tile grid geometry (must match CyberDeck.ini) for the zone-change pulse and hover hotspots
 local COLS = {8, 80, 152, 224}
@@ -60,16 +57,15 @@ local winNextTick, winEveryTicks, winTries = 1, 20, 0     -- WDDM fallback: 10 s
 local histNextTick = 1                                     -- history sample: 2 s
 
 local HIST_N = 14
-local HIST_STEP = 2
 local HIST_H = 16
 -- hover tooltip: top process per resource (topproc.ps1)
 local HOVER_META = {
-  CPU  = { tag = "TOP CPU",      fmt = "pct" },
-  GPU  = { tag = "TOP GPU LOAD", fmt = "pct" },
-  GMEM = { tag = "TOP GPU VRAM", fmt = "bytes" },
-  RAM  = { tag = "TOP RAM",      fmt = "bytes" },
-  IO   = { tag = "TOP DISK IO",  fmt = "rate" },
-  NET  = { tag = "TOP NET / TCP CONN", fmt = "conn" },
+  CPU  = { tag = "TOP CPU" },
+  GPU  = { tag = "TOP GPU LOAD" },
+  GMEM = { tag = "TOP GPU VRAM" },
+  RAM  = { tag = "TOP RAM" },
+  IO   = { tag = "TOP DISK IO" },
+  NET  = { tag = "TOP NET / TCP CONN" },
 }
 -- tile -> resource metric: adjacent tiles reuse the same top process
 local TILE_TOP = {
@@ -84,8 +80,10 @@ local hoverId = nil
 local topData = {}
 local topRaw = nil
 local topBusy = false
+local topDone = false
 local topStartTick = -1000
 local topFetchedTick = -1000
+local lastWinRaw = nil
 local HIST_ORDER = {"CPU", "GPU", "RAM", "NET"}
 local hist = {
   CPU = { buf = {}, meter = "hsCPU", val = "hvCPU" },
@@ -299,10 +297,14 @@ local function pollSmi(noSched)
   local raw = ms:GetStringValue() or ""
   if raw ~= lastRaw then
     lastRaw = raw
-    local p = parseSmi(raw)
-    if p then
-      smi = p
-      smiEveryTicks = 6
+    if raw ~= "" then
+      local p = parseSmi(raw)
+      if p then
+        smi = p
+        smiEveryTicks = 6
+      else
+        smi = nil
+      end
     end
   end
   if smi == nil and smiTries >= 4 then
@@ -330,10 +332,14 @@ local function pollSmiPwr(noSched)
   local raw = ms:GetStringValue() or ""
   if raw ~= lastPwrRaw then
     lastPwrRaw = raw
-    local v = parsePwrAvg(raw)
-    if v then
-      pwrAvg = v
-      pwrEveryTicks = 16
+    if raw ~= "" then
+      local v = parsePwrAvg(raw)
+      if v then
+        pwrAvg = v
+        pwrEveryTicks = 16
+      else
+        pwrAvg = nil
+      end
     end
   end
   if pwrAvg == nil and pwrTries >= 3 then
@@ -354,11 +360,21 @@ local function pollWinGpu(noSched)
     SKIN:Bang("!CommandMeasure", "mGpuWin", "Run")
   end
   local raw = ms:GetStringValue() or ""
-  local v = tonumber((trim(raw):gsub(",", ".")))
-  if v ~= nil then
-    winGpu = clamp(v, 0, 100)
-    winEveryTicks = 20
-  elseif winGpu == nil and winTries >= 3 then
+  if raw ~= lastWinRaw then
+    lastWinRaw = raw
+    local s = trim(raw)
+    if s ~= "" then
+      local v = tonumber((s:gsub(",", ".")))
+      if v ~= nil then
+        winGpu = clamp(v, 0, 100)
+        winEveryTicks = 20
+        winTries = 0
+      elseif s:upper() == "NA" then
+        winGpu = nil  -- no GPU engine instances / counters: show n/a, do not keep a stale value
+      end
+    end
+  end
+  if winGpu == nil and winTries >= 3 then
     winEveryTicks = 120
   end
 end
@@ -652,8 +668,10 @@ function Initialize()
   topData = {}
   topRaw = nil
   topBusy = false
+  topDone = false
   topStartTick = -1000
   topFetchedTick = -1000
+  lastWinRaw = nil
   for _, name in ipairs(HIST_ORDER) do hist[name].buf = {} end
 end
 
@@ -666,18 +684,18 @@ function Update(noSched)
   pollSmiPwr(noSched)
   pollWinGpu(noSched)
 
-  -- Top-process tooltip data (fetched on demand by Hover, applied by Kick/Update)
-  local mtop = SKIN:GetMeasure("mTopProc")
-  if mtop ~= nil then
-    local raw = mtop:GetStringValue() or ""
-    if trim(raw) ~= "" and raw ~= topRaw then
-      topRaw = raw
-      topData = {}
-      parseTop(raw)
-      topBusy = false
-      topFetchedTick = tick
-      if hoverId ~= nil then refreshHover() end
-    end
+  -- Top-process tooltip data (run on demand by Hover; TopDone() is called by FinishAction)
+  if topDone then
+    topDone = false
+    topBusy = false
+    topFetchedTick = tick
+    local mtop = SKIN:GetMeasure("mTopProc")
+    local raw = ""
+    if mtop ~= nil then raw = mtop:GetStringValue() or "" end
+    topRaw = raw
+    topData = {}
+    if trim(raw) ~= "" then parseTop(raw) end
+    if hoverId ~= nil then refreshHover() end
   end
   if topBusy and tick - topStartTick > 50 then topBusy = false end
 
@@ -739,7 +757,7 @@ function Update(noSched)
       else usedTxt = f0(smi.memUsed) .. "M" end
       if smi.memTotal >= 1024 then totTxt = string.format("%.1fG", smi.memTotal / 1024)
       else totTxt = f0(smi.memTotal) .. "M" end
-      setTile("GMEM", usedTxt, "of " .. totTxt .. " / " .. f0(pct) .. "%", pct, zoneOf(pct, T_LOAD))
+      setTile("GMEM", usedTxt, totTxt .. " / " .. f0(pct) .. "%", pct, zoneOf(pct, T_LOAD))
     else
       setTile("GMEM", "n/a", "NO DATA", 0, 0)
     end
@@ -756,7 +774,7 @@ function Update(noSched)
     if pwr == nil then pwr = pwrAvg end  -- Power Samples Avg (power.draw is [N/A] on GTX 1050 Ti)
     if pwr ~= nil and pwr > 0 then
       local pp = clamp(pwr / plim * 100, 0, 100)
-      setTile("PWR", f0(pwr) .. "W", "of " .. f0(plim) .. "W / " .. f0(pp) .. "%", pp, zoneOf(pp, T_LOAD))
+      setTile("PWR", f0(pwr) .. "W", f0(plim) .. "W / " .. f0(pp) .. "%", pp, zoneOf(pp, T_LOAD))
     else
       setTile("PWR", "n/a", "LIMIT " .. f0(plim) .. "W", 0, 0)
     end
@@ -776,7 +794,7 @@ function Update(noSched)
     if memUsed > 0 and memLimit > 0 then
       local pct = clamp(memUsed / memLimit * 100, 0, 100)
       setTile("GMEM", string.format("%.1fG", memUsed / 1073741824),
-        string.format("of %.1fG / %s%%", memLimit / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
+        string.format("%.1fG / %s%%", memLimit / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
     else
       setTile("GMEM", "n/a", label, 0, 0)
     end
@@ -795,7 +813,7 @@ function Update(noSched)
     local pct = clamp(ru / rt * 100, 0, 100)
     curRamPct = pct
     setTile("RAM", string.format("%.1fG", ru / 1073741824),
-      string.format("of %.1fG / %s%%", rt / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
+      string.format("%.1fG / %s%%", rt / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
   else
     setTile("RAM", "n/a", "NO DATA", 0, 0)
   end
@@ -806,7 +824,7 @@ function Update(noSched)
     local pct = clamp(su / st * 100, 0, 100)
     -- same "used GB / of total / %" layout as RAM and GPU VRAM
     setTile("SWAP", string.format("%.1fG", su / 1073741824),
-      string.format("of %.1fG / %s%%", st / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
+      string.format("%.1fG / %s%%", st / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
   else
     setTile("SWAP", "n/a", "NO PAGEFILE", 0, 0)
   end
@@ -891,5 +909,12 @@ end
 -- Called from RunCommand FinishAction of mSmi / mSmiPwr / mGpuWin:
 -- apply the fresh async result and repaint right away instead of waiting for the next tick.
 function Kick()
+  Update(true)
+end
+
+-- Called from RunCommand FinishAction of mTopProc (top-process tooltip script).
+-- Separate callback so an identical repeated result still completes the fetch.
+function TopDone()
+  topDone = true
   Update(true)
 end
