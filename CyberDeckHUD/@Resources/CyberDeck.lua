@@ -1,6 +1,8 @@
--- CyberDeck HUD v2.1 - controller (ASCII only)
+-- CyberDeck HUD v2.4 - controller (ASCII only)
 -- No HWiNFO: Rainmeter built-in measures, UsageMonitor, PingPlugin, nvidia-smi (RunCommand).
 -- Tiles are highlighted (fill + border) by their load zone.
+-- v2.4: 500 ms tick, async results applied immediately on FinishAction (Kick),
+--       redraw only when something changed, ActionTimer pulse on zone change.
 
 local DEG = string.char(176)
 local ZCOL = {
@@ -28,23 +30,34 @@ local SLOT_Y = 279
 local SLOT_TRACK_Y = 292
 local SLOT_FREE_Y = 296
 
+-- tile grid geometry (must match CyberDeck.ini) for the zone-change pulse
+local COLS = {9, 104, 199, 294}
+local ROWS = {34, 91, 148, 205}
+local TILE_POS = {
+  CPU = {1, 1}, FRQ = {2, 1}, CORES = {3, 1}, IO = {4, 1},
+  GPU = {1, 2}, GTMP = {2, 2}, GCLK = {3, 2}, GMEM = {4, 2},
+  FAN = {1, 3}, PWR = {2, 3}, RAM = {3, 3}, SWAP = {4, 3},
+  NDOWN = {1, 4}, NUP = {2, 4}, PING = {3, 4}, UP = {4, 4},
+}
+
 local CFG = {}
 local oc = {}
+local tick = 0
+local dirty = false
+local lastZone = {}
+local pendingPulse = nil
+local lastPulseTick = -100
 local smi = nil
 local lastRaw = nil
-local lastSmiRun = -100
-local smiEvery = 3
-local smiTriggers = 0
 local pwrAvg = nil
 local lastPwrRaw = nil
-local lastPwrRun = -100
-local pwrEvery = 8
-local pwrTriggers = 0
 -- Windows GPU counters fallback (Intel/AMD iGPU when nvidia-smi is absent)
 local winGpu = nil
-local winGpuTried = 0
-local winGpuEvery = 8
-local lastWinRun = -100
+-- all timers are in 500 ms ticks (Update=500)
+local smiNextTick, smiEveryTicks, smiTries = 1, 6, 0      -- nvidia-smi query: 3 s
+local pwrNextTick, pwrEveryTicks, pwrTries = 1, 16, 0     -- GPU power: 8 s
+local winNextTick, winEveryTicks, winTries = 1, 20, 0     -- WDDM fallback: 10 s
+local histNextTick = 1                                     -- history sample: 2 s
 
 local HIST_N = 18
 local HIST_STEP = 2
@@ -56,7 +69,6 @@ local hist = {
   RAM = { buf = {}, meter = "hsRAM", val = "hvRAM" },
   NET = { buf = {}, meter = "hsNET", val = "hvNET" },
 }
-local lastSample = -100
 
 local function trim(s)
   if s == nil then return "" end
@@ -90,7 +102,32 @@ local function setOpt(meter, opt, val)
   local k = meter .. "." .. opt
   if oc[k] == val then return end
   oc[k] = val
+  dirty = true
   SKIN:Bang("!SetOption", meter, opt, val)
+end
+
+-- Remember the zone of every tile; a change schedules a short ActionTimer pulse.
+local function checkZone(id, z)
+  local prev = lastZone[id]
+  lastZone[id] = z
+  if prev ~= nil and prev ~= z and z > 0 and pendingPulse == nil then
+    pendingPulse = { id = id, zone = z }
+  end
+end
+
+-- Flashes the tile that just changed its zone (at most once per second).
+local function applyPulse()
+  if pendingPulse == nil then return end
+  if tick - lastPulseTick < 2 then return end  -- keep pendingPulse until next tick
+  local id, z = pendingPulse.id, pendingPulse.zone
+  local p = TILE_POS[id]
+  pendingPulse = nil
+  if not p then return end
+  lastPulseTick = tick
+  SKIN:Bang("!SetVariable", "PulseX", tostring(COLS[p[1]]))
+  SKIN:Bang("!SetVariable", "PulseY", tostring(ROWS[p[2]]))
+  SKIN:Bang("!SetVariable", "PulseCol", COL[z])
+  SKIN:Bang("!CommandMeasure", "mPulseAnim", "Execute 1")
 end
 
 local function num(name)
@@ -139,6 +176,7 @@ local function setTile(id, text, sub, pct, zone)
   setOpt("s" .. id, "Text", sub)
 
   local active = zone ~= nil and zone > 0
+  checkZone(id, active and zone or 0)
   local col, fill, stroke, w
   if active then
     col = COL[zone]
@@ -174,6 +212,7 @@ end
 local function updateCores()
   local avg = clamp(num("mCPU") or 0, 0, 100)
   local za = zoneOf(avg, T_LOAD)
+  checkZone("CORES", za)
   setOpt("bCORES", "Shape",
     "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. tint(za, 0.16) ..
     " | StrokeWidth 1 | Stroke Color " .. COL[za] .. ",200")
@@ -223,12 +262,15 @@ local function parseSmi(raw)
   }
 end
 
-local function pollSmi(now)
+-- Schedules nvidia-smi runs (async RunCommand) and parses whatever output has arrived.
+-- noSched == true is used by Kick() when a process just finished: parse/redraw now,
+-- but do not start new processes or advance timers.
+local function pollSmi(noSched)
   local ms = SKIN:GetMeasure("mSmi")
   if not ms then return end
-  if now - lastSmiRun >= smiEvery then
-    lastSmiRun = now
-    smiTriggers = smiTriggers + 1
+  if not noSched and tick >= smiNextTick then
+    smiNextTick = tick + smiEveryTicks
+    smiTries = smiTries + 1
     SKIN:Bang("!CommandMeasure", "mSmi", "Run")
   end
   local raw = ms:GetStringValue() or ""
@@ -237,11 +279,11 @@ local function pollSmi(now)
     local p = parseSmi(raw)
     if p then
       smi = p
-      smiEvery = 3
+      smiEveryTicks = 6
     end
   end
-  if smi == nil and smiTriggers >= 4 then
-    smiEvery = 30
+  if smi == nil and smiTries >= 4 then
+    smiEveryTicks = 120
   end
 end
 
@@ -253,13 +295,13 @@ local function parsePwrAvg(raw)
   return tonumber(v)
 end
 
-local function pollSmiPwr(now)
+local function pollSmiPwr(noSched)
   local ms = SKIN:GetMeasure("mSmiPwr")
   if not ms then return end
   if smi == nil then return end
-  if now - lastPwrRun >= pwrEvery then
-    lastPwrRun = now
-    pwrTriggers = pwrTriggers + 1
+  if not noSched and tick >= pwrNextTick then
+    pwrNextTick = tick + pwrEveryTicks
+    pwrTries = pwrTries + 1
     SKIN:Bang("!CommandMeasure", "mSmiPwr", "Run")
   end
   local raw = ms:GetStringValue() or ""
@@ -268,33 +310,33 @@ local function pollSmiPwr(now)
     local v = parsePwrAvg(raw)
     if v then
       pwrAvg = v
-      pwrEvery = 8
+      pwrEveryTicks = 16
     end
   end
-  if pwrAvg == nil and pwrTriggers >= 3 then
-    pwrEvery = 60
+  if pwrAvg == nil and pwrTries >= 3 then
+    pwrEveryTicks = 120
   end
 end
 
 -- Windows GPU counters fallback for Intel/AMD iGPU (used only when nvidia-smi gave nothing).
--- mGpuWin runs a small PowerShell one-liner that sums GPU Engine utilization per engine type
+-- mGpuWin runs @Resources\gpuwin.ps1, which sums GPU Engine utilization per engine type
 -- and returns the maximum (the same idea as Task Manager's GPU utilization).
-local function pollWinGpu(now)
+local function pollWinGpu(noSched)
   local ms = SKIN:GetMeasure("mGpuWin")
   if not ms then return end
   if smi ~= nil then return end
-  if now - lastWinRun >= winGpuEvery then
-    lastWinRun = now
-    winGpuTried = winGpuTried + 1
+  if not noSched and tick >= winNextTick then
+    winNextTick = tick + winEveryTicks
+    winTries = winTries + 1
     SKIN:Bang("!CommandMeasure", "mGpuWin", "Run")
   end
   local raw = ms:GetStringValue() or ""
   local v = tonumber((trim(raw):gsub(",", ".")))
   if v ~= nil then
     winGpu = clamp(v, 0, 100)
-    winGpuEvery = 8
-  elseif winGpu == nil and winGpuTried >= 3 then
-    winGpuEvery = 60
+    winEveryTicks = 20
+  elseif winGpu == nil and winTries >= 3 then
+    winEveryTicks = 120
   end
 end
 
@@ -463,29 +505,32 @@ function Initialize()
   CFG.PwrMax        = getNumVar("PwrMax", 75)
   CFG.GpuTempMax    = getNumVar("GpuTempMax", 100)
   CFG.PingHost      = getVar("PingHost", "1.1.1.1")
-  lastSmiRun = -100
-  lastRaw = nil
+  oc = {}
+  tick = 0
+  dirty = false
+  lastZone = {}
+  pendingPulse = nil
+  lastPulseTick = -100
   smi = nil
-  smiEvery = 3
-  smiTriggers = 0
+  lastRaw = nil
   pwrAvg = nil
   lastPwrRaw = nil
-  lastPwrRun = -100
-  pwrEvery = 8
-  pwrTriggers = 0
   winGpu = nil
-  winGpuTried = 0
-  winGpuEvery = 8
-  lastWinRun = -100
-  lastSample = -100
+  smiNextTick, smiEveryTicks, smiTries = 1, 6, 0
+  pwrNextTick, pwrEveryTicks, pwrTries = 1, 16, 0
+  winNextTick, winEveryTicks, winTries = 1, 20, 0
+  histNextTick = 1
   for _, name in ipairs(HIST_ORDER) do hist[name].buf = {} end
 end
 
-function Update()
-  local now = os.time()
-  pollSmi(now)
-  pollSmiPwr(now)
-  pollWinGpu(now)
+-- noSched == true: called from Kick() right after an async process finished.
+-- Parses the fresh output and redraws immediately without touching timers.
+function Update(noSched)
+  noSched = noSched == true
+  if not noSched then tick = tick + 1 end
+  pollSmi(noSched)
+  pollSmiPwr(noSched)
+  pollWinGpu(noSched)
 
   -- CPU
   local curCpu = clamp(num("mCPU") or 0, 0, 100)
@@ -645,9 +690,9 @@ function Update()
   else upTxt = h .. "h " .. pad2(mi) .. "m" end
   setTile("UP", upTxt, "BOOT " .. os.date("%d.%m %H:%M", os.time() - up), 0, 2)
 
-  -- History sparklines: sample every 2 s, redraw bars; value labels update every tick
-  if now - lastSample >= HIST_STEP then
-    lastSample = now
+  -- History sparklines: sample every 2 s (4 ticks), redraw bars; labels update on change
+  if not noSched and tick >= histNextTick then
+    histNextTick = tick + 4
     pushHist("CPU", curCpu)
     pushHist("GPU", curGpu or 0)
     pushHist("RAM", curRamPct)
@@ -681,7 +726,21 @@ function Update()
   else gpuSrc = "GPU --" end
   setOpt("tStatus", "Text", "SRC: RAINMETER | " .. gpuSrc)
 
-  SKIN:Bang("!UpdateMeter", "*")
-  SKIN:Bang("!Redraw")
+  -- ActionTimer pulse for a tile whose zone just changed
+  applyPulse()
+
+  -- Redraw only when Lua actually changed something (native meters like the clock
+  -- are repainted by Rainmeter itself).
+  if dirty then
+    SKIN:Bang("!UpdateMeter", "*")
+    SKIN:Bang("!Redraw")
+    dirty = false
+  end
   return 0
+end
+
+-- Called from RunCommand FinishAction of mSmi / mSmiPwr / mGpuWin:
+-- apply the fresh async result and repaint right away instead of waiting for the next tick.
+function Kick()
+  Update(true)
 end
