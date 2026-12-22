@@ -19,20 +19,20 @@ local T_LOAD = {20,45,70,90}
 local T_TEMP = {40,60,75,90}
 local T_PING = {20,50,100,150}
 
--- geometry (must match CyberDeck.ini)
-local TW, TH = 90, 52
-local BARW = 74
+-- geometry (must match CyberDeck.ini): square tiles 68x68, panel 300x430
+local TW, TH = 68, 68
+local BARW = 54
 
 local LETTERS = {"C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z"}
 local MAXSLOTS = 8
-local SLOT_X0, SLOT_W, SLOT_GAP = 15, 363, 3
+local SLOT_X0, SLOT_W, SLOT_GAP = 14, 270, 3
 local SLOT_Y = 279
 local SLOT_TRACK_Y = 292
 local SLOT_FREE_Y = 296
 
--- tile grid geometry (must match CyberDeck.ini) for the zone-change pulse
-local COLS = {9, 104, 199, 294}
-local ROWS = {34, 91, 148, 205}
+-- tile grid geometry (must match CyberDeck.ini) for the zone-change pulse and hover hotspots
+local COLS = {8, 80, 152, 224}
+local ROWS = {34, 107, 180, 253}
 local TILE_POS = {
   CPU = {1, 1}, FRQ = {2, 1}, CORES = {3, 1}, IO = {4, 1},
   GPU = {1, 2}, GTMP = {2, 2}, GCLK = {3, 2}, GMEM = {4, 2},
@@ -59,9 +59,31 @@ local pwrNextTick, pwrEveryTicks, pwrTries = 1, 16, 0     -- GPU power: 8 s
 local winNextTick, winEveryTicks, winTries = 1, 20, 0     -- WDDM fallback: 10 s
 local histNextTick = 1                                     -- history sample: 2 s
 
-local HIST_N = 18
+local HIST_N = 14
 local HIST_STEP = 2
 local HIST_H = 16
+-- hover tooltip: top process per resource (topproc.ps1)
+local HOVER_META = {
+  CPU  = { tag = "TOP CPU",      fmt = "pct" },
+  GPU  = { tag = "TOP GPU LOAD", fmt = "pct" },
+  GMEM = { tag = "TOP GPU VRAM", fmt = "bytes" },
+  RAM  = { tag = "TOP RAM",      fmt = "bytes" },
+  IO   = { tag = "TOP DISK IO",  fmt = "rate" },
+}
+-- tile -> resource metric: adjacent tiles reuse the same top process
+local TILE_TOP = {
+  CPU = "CPU", FRQ = "CPU", CORES = "CPU",
+  GPU = "GPU", GTMP = "GPU", GCLK = "GPU", FAN = "GPU", PWR = "GPU",
+  GMEM = "GMEM",
+  RAM = "RAM", SWAP = "RAM",
+  IO = "IO",
+}
+local hoverId = nil
+local topData = {}
+local topRaw = nil
+local topBusy = false
+local topStartTick = -1000
+local topFetchedTick = -1000
 local HIST_ORDER = {"CPU", "GPU", "RAM", "NET"}
 local hist = {
   CPU = { buf = {}, meter = "hsCPU", val = "hvCPU" },
@@ -197,7 +219,6 @@ local function setTile(id, text, sub, pct, zone)
   setOpt("b" .. id, "Shape",
     "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. fill ..
     " | StrokeWidth 1 | Stroke Color " .. stroke)
-  setOpt("d" .. id, "Shape", "Rectangle 0,6,2,40,1 | Fill Color " .. col)
   setOpt("f" .. id, "Shape", "Rectangle 0,0," .. w .. ",2,1 | Fill Color " .. col)
 
   local vcol = "235,243,250"
@@ -217,15 +238,14 @@ local function updateCores()
   setOpt("bCORES", "Shape",
     "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. tint(za, 0.16) ..
     " | StrokeWidth 1 | Stroke Color " .. COL[za] .. ",200")
-  setOpt("dCORES", "Shape", "Rectangle 0,6,2,40,1 | Fill Color " .. COL[za])
   setOpt("vCORES", "FontColor", "235,243,250")
   for i = 0, 3 do
     local v = clamp(num("mCPU" .. i) or 0, 0, 100)
     local z = zoneOf(v, T_LOAD)
-    local h = math.floor(20 * v / 100 + 0.5)
+    local h = math.floor(28 * v / 100 + 0.5)
     if h < 1 then h = 1 end
     setOpt("cFil" .. i, "Shape",
-      "Rectangle 0," .. (20 - h) .. ",16," .. h .. ",1 | Fill Color " .. COL[z])
+      "Rectangle 0," .. (28 - h) .. ",11," .. h .. ",1 | Fill Color " .. COL[z])
     setOpt("cVal" .. i, "Text", f0(v))
     setOpt("cVal" .. i, "FontColor", COL[z])
   end
@@ -455,7 +475,7 @@ local function updateDrives()
       setOpt(pct, "Text", f0(d.pct) .. "%")
       setOpt(pct, "FontColor", COL[d.zone])
       setOpt(free, "X", tostring(sx + 1))
-      setOpt(free, "Text", string.format("%.1fG FREE", d.freeG))
+      setOpt(free, "Text", string.format("%.1fG", d.freeG))
       local bw = sw - 2
       if bw < 2 then bw = 2 end
       setOpt(trk, "X", tostring(sx + 1))
@@ -493,6 +513,109 @@ local function fmtRate(bytes)
 end
 
 -- ---------------------------------------------------------------------------
+-- Hover tooltip: top process per resource (topproc.ps1, on demand)
+-- ---------------------------------------------------------------------------
+
+local function flush()
+  if dirty then
+    SKIN:Bang("!UpdateMeter", "*")
+    SKIN:Bang("!Redraw")
+    dirty = false
+  end
+end
+
+local function fmtBytes(b)
+  b = b or 0
+  if b >= 1073741824 then return string.format("%.1fG", b / 1073741824) end
+  if b >= 1048576 then return string.format("%.0fM", b / 1048576) end
+  if b >= 1024 then return string.format("%.0fK", b / 1024) end
+  return string.format("%.0fB", b)
+end
+
+local function fmtByteRate(b)
+  b = b or 0
+  if b >= 1073741824 then return string.format("%.1fG/s", b / 1073741824) end
+  if b >= 1048576 then return string.format("%.1fM/s", b / 1048576) end
+  if b >= 1024 then return string.format("%.0fK/s", b / 1024) end
+  return string.format("%.0fB/s", b)
+end
+
+local function topValueText(metric, val)
+  if metric == "RAM" or metric == "GMEM" then return fmtBytes(val) end
+  if metric == "IO" then return fmtByteRate(val) end
+  return f0(val) .. "%"
+end
+
+local function parseTop(raw)
+  raw = (raw or ""):gsub("\r", "")
+  for line in (raw .. "\n"):gmatch("(.-)\n") do
+    line = trim(line)
+    local m, name, val = line:match("^([A-Z]+)|([^|]*)|([^|]*)$")
+    if m ~= nil and HOVER_META[m] ~= nil then
+      local n = tonumber(val)
+      if n ~= nil and name ~= nil and name ~= "" then
+        topData[m] = { name = name, val = n }
+      end
+    end
+  end
+end
+
+local function hideHover()
+  setOpt("tipBox", "Hidden", "1")
+  setOpt("tipTag", "Hidden", "1")
+  setOpt("tipName", "Hidden", "1")
+  setOpt("tipVal", "Hidden", "1")
+  flush()
+end
+
+local function refreshHover()
+  if hoverId == nil then return end
+  local metric = TILE_TOP[hoverId]
+  if metric == nil then return end
+  local meta = HOVER_META[metric]
+  if meta == nil then return end
+  local d = topData[metric]
+  local name, val
+  if d ~= nil then
+    name = d.name
+    val = topValueText(metric, d.val)
+  elseif topBusy then
+    name = "scanning..."
+    val = "..."
+  else
+    name = "no data"
+    val = ""
+  end
+  setOpt("tipTag", "Text", meta.tag)
+  setOpt("tipName", "Text", name)
+  setOpt("tipVal", "Text", val)
+  setOpt("tipBox", "Hidden", "0")
+  setOpt("tipTag", "Hidden", "0")
+  setOpt("tipName", "Hidden", "0")
+  setOpt("tipVal", "Hidden", "0")
+  flush()
+end
+
+-- Called from the invisible tile hotspots: [!CommandMeasure mScript "Hover('CPU')"]
+function Hover(tile)
+  if TILE_TOP[tile] == nil then return end
+  hoverId = tile
+  if not topBusy and (tick - topFetchedTick >= 20) then
+    topBusy = true
+    topStartTick = tick
+    SKIN:Bang("!CommandMeasure", "mTopProc", "Run")
+  end
+  refreshHover()
+end
+
+function Unhover(tile)
+  if hoverId == tile then
+    hoverId = nil
+    hideHover()
+  end
+end
+
+-- ---------------------------------------------------------------------------
 -- Main
 -- ---------------------------------------------------------------------------
 
@@ -522,6 +645,12 @@ function Initialize()
   pwrNextTick, pwrEveryTicks, pwrTries = 1, 16, 0
   winNextTick, winEveryTicks, winTries = 1, 20, 0
   histNextTick = 1
+  hoverId = nil
+  topData = {}
+  topRaw = nil
+  topBusy = false
+  topStartTick = -1000
+  topFetchedTick = -1000
   for _, name in ipairs(HIST_ORDER) do hist[name].buf = {} end
 end
 
@@ -533,6 +662,21 @@ function Update(noSched)
   pollSmi(noSched)
   pollSmiPwr(noSched)
   pollWinGpu(noSched)
+
+  -- Top-process tooltip data (fetched on demand by Hover, applied by Kick/Update)
+  local mtop = SKIN:GetMeasure("mTopProc")
+  if mtop ~= nil then
+    local raw = mtop:GetStringValue() or ""
+    if trim(raw) ~= "" and raw ~= topRaw then
+      topRaw = raw
+      topData = {}
+      parseTop(raw)
+      topBusy = false
+      topFetchedTick = tick
+      if hoverId ~= nil then refreshHover() end
+    end
+  end
+  if topBusy and tick - topStartTick > 50 then topBusy = false end
 
   -- CPU
   local curCpu = clamp(num("mCPU") or 0, 0, 100)
@@ -690,7 +834,7 @@ function Update(noSched)
   local upTxt
   if d > 0 then upTxt = d .. "d " .. pad2(h) .. "h"
   else upTxt = h .. "h " .. pad2(mi) .. "m" end
-  setTile("UP", upTxt, "BOOT " .. os.date("%d.%m %H:%M", os.time() - up), 0, 2)
+  setTile("UP", upTxt, os.date("%d.%m %H:%M", os.time() - up), 0, 2)
 
   -- History sparklines: sample every 2 s (4 ticks), redraw bars; labels update on change
   if not noSched and tick >= histNextTick then
