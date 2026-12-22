@@ -110,6 +110,7 @@ end
 local function checkZone(id, z)
   local prev = lastZone[id]
   lastZone[id] = z
+  if CFG.ZonePulse == 0 then return end
   if prev ~= nil and prev ~= z and z > 0 and pendingPulse == nil then
     pendingPulse = { id = id, zone = z }
   end
@@ -505,6 +506,7 @@ function Initialize()
   CFG.PwrMax        = getNumVar("PwrMax", 75)
   CFG.GpuTempMax    = getNumVar("GpuTempMax", 100)
   CFG.PingHost      = getVar("PingHost", "1.1.1.1")
+  CFG.ZonePulse     = getNumVar("ZonePulse", 1)
   oc = {}
   tick = 0
   dirty = false

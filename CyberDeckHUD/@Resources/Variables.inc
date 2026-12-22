@@ -30,3 +30,6 @@ PingHost=1.1.1.1
 
 ; --- GPU через nvidia-smi (RunCommand, входит в драйвер NVIDIA) ---
 NvidiaSmi=nvidia-smi.exe
+
+; --- Пульсация плитки при смене цветовой зоны (1 = вкл, 0 = выкл) ---
+ZonePulse=1
