@@ -1,4 +1,4 @@
--- CyberDeck HUD v2.4 - controller (ASCII only)
+-- CyberDeck HUD v2.9 - controller (ASCII only)
 -- No HWiNFO: Rainmeter built-in measures, UsageMonitor, PingPlugin, nvidia-smi (RunCommand).
 -- Tiles are highlighted (fill + border) by their load zone.
 -- v2.4: 500 ms tick, async results applied immediately on FinishAction (Kick),
@@ -806,10 +806,11 @@ function Update(noSched)
   end
 
   -- RAM / SWAP
+  -- Rainmeter PhysicalMemory / SwapMemory without Total=1 return USED bytes
+  -- (same numbers as Task Manager "В памяти: используется" and "Выделено").
   local curRamPct = 0
-  local rt, rf = num("mRamTotal") or 0, num("mRamFree") or 0
+  local rt, ru = num("mRamTotal") or 0, num("mRamUsed") or 0
   if rt > 0 then
-    local ru = rt - rf
     local pct = clamp(ru / rt * 100, 0, 100)
     curRamPct = pct
     setTile("RAM", string.format("%.1fG", ru / 1073741824),
@@ -818,11 +819,10 @@ function Update(noSched)
     setTile("RAM", "n/a", "NO DATA", 0, 0)
   end
 
-  local st, sf = num("mSwapTotal") or 0, num("mSwapFree") or 0
+  local st, su = num("mSwapTotal") or 0, num("mSwapUsed") or 0
   if st > 0 then
-    local su = st - sf
     local pct = clamp(su / st * 100, 0, 100)
-    -- same "used GB / of total / %" layout as RAM and GPU VRAM
+    -- same "used GB / total / %" layout as RAM and GPU VRAM
     setTile("SWAP", string.format("%.1fG", su / 1073741824),
       string.format("%.1fG / %s%%", st / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
   else
