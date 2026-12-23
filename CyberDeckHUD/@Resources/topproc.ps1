@@ -16,10 +16,13 @@ if ($procs) {
     $cpuName = $null; $cpuVal = -1.0
     $ramName = $null; $ramVal = -1.0
     $ioName  = $null; $ioVal  = -1.0
+    $skipNames = @('Memory Compression', 'System', 'Registry', 'Secure System', 'System Idle Process', 'Idle', 'vmmem', 'vmmemWSL')
     foreach ($p in $procs) {
-        $n = [string]$p.Name
+        $n = ([string]$p.Name).Trim()
         if ($n -eq '_Total' -or $n -eq 'Idle' -or $n.StartsWith('_')) { continue }
+        if ([int]$p.IDProcess -eq $PID) { continue }  # exclude this helper PowerShell run
         $n = ($n -replace '#\d+$', '')
+        if ($skipNames -contains $n) { continue }     # pseudo/system processes, not applications
         $c = [double]$p.PercentProcessorTime / $cores
         if ($c -gt $cpuVal) { $cpuVal = $c; $cpuName = $n }
         $r = [double]$p.WorkingSetPrivate
