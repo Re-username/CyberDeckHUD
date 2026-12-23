@@ -7,16 +7,43 @@
 --       fast topproc.exe per group + prefetch/10s cache for instant hover tooltip.
 
 local DEG = string.char(176)
-local ZCOL = {
+-- Default ("default" variant) palette; overridden in Initialize from skin variables (cyberpunk theme).
+local DEFAULT_ZCOL = {
   {46,120,255},   -- 1 blue
   {44,201,255},   -- 2 cyan
   {55,224,58},    -- 3 green
   {255,170,0},    -- 4 amber
   {255,46,46},    -- 5 red
 }
-local COL = {"46,120,255", "44,201,255", "55,224,58", "255,170,0", "255,46,46"}
-local NEUTRAL_FILL = "13,19,26,236"
-local NEUTRAL_STROKE = "34,48,62,255"
+local DEFAULT_COL = {"46,120,255", "44,201,255", "55,224,58", "255,170,0", "255,46,46"}
+local DEFAULT_PAL = {
+  base = {13,19,26},
+  neutralFill = "13,19,26,236",
+  neutralStroke = "34,48,62,255",
+  neutralBar = "70,90,105",
+  track = "26,38,50",
+  value = "235,243,250",
+  alarmValue = "255,190,190",
+  inactiveValue = "125,145,160",
+  subActive = "170,196,214",
+  subInactive = "115,135,150",
+  alarmZone = 5,
+  mix = 0.16,
+  alarmMix = 0.24,
+}
+local ZCOL = {}
+local COL = {}
+local PAL = {}
+local function resetPalette()
+  for i = 1, 5 do
+    ZCOL[i] = { DEFAULT_ZCOL[i][1], DEFAULT_ZCOL[i][2], DEFAULT_ZCOL[i][3] }
+    COL[i] = DEFAULT_COL[i]
+  end
+  for k, v in pairs(DEFAULT_PAL) do
+    if type(v) == "table" then PAL[k] = { v[1], v[2], v[3] } else PAL[k] = v end
+  end
+end
+resetPalette()
 local T_LOAD = {20,45,70,90}
 local T_TEMP = {40,60,75,90}
 local T_PING = {20,50,100,150}
@@ -200,10 +227,10 @@ end
 
 -- Mix zone color into the dark tile base for a tinted "glass" fill.
 local function tint(n, t)
-  local c = ZCOL[n]
-  local r = math.floor(13 * (1 - t) + c[1] * t + 0.5)
-  local g = math.floor(19 * (1 - t) + c[2] * t + 0.5)
-  local b = math.floor(26 * (1 - t) + c[3] * t + 0.5)
+  local c = ZCOL[n] or ZCOL[1]
+  local r = math.floor(PAL.base[1] * (1 - t) + c[1] * t + 0.5)
+  local g = math.floor(PAL.base[2] * (1 - t) + c[2] * t + 0.5)
+  local b = math.floor(PAL.base[3] * (1 - t) + c[3] * t + 0.5)
   return r .. "," .. g .. "," .. b .. ",236"
 end
 
@@ -222,18 +249,18 @@ local function setTile(id, text, sub, pct, zone)
   local active = zone ~= nil and zone > 0
   checkZone(id, active and zone or 0, pct or 0)
   local col, fill, stroke, w
+  local alarm = active and zone >= PAL.alarmZone
   if active then
     col = COL[zone]
-    -- same tint strength for every zone so all tiles look equally weighted;
-    -- red alarm is only slightly stronger, border a bit brighter
-    fill = tint(zone, zone == 5 and 0.24 or 0.16)
-    stroke = col .. (zone == 5 and ",255" or ",200")
+    -- slightly stronger tint/border for alarm zones, regular for normal zones
+    fill = tint(zone, alarm and PAL.alarmMix or PAL.mix)
+    stroke = col .. (alarm and ",255" or ",200")
     w = math.floor(BARW * clamp(pct or 0, 0, 100) / 100 + 0.5)
     if w < 0 then w = 0 end
   else
-    col = "70,90,105"
-    fill = NEUTRAL_FILL
-    stroke = NEUTRAL_STROKE
+    col = PAL.neutralBar
+    fill = PAL.neutralFill
+    stroke = PAL.neutralStroke
     w = 0
   end
 
@@ -242,24 +269,25 @@ local function setTile(id, text, sub, pct, zone)
     " | StrokeWidth 1 | Stroke Color " .. stroke)
   setOpt("f" .. id, "Shape", "Rectangle 0,0," .. w .. ",2,1 | Fill Color " .. col)
 
-  local vcol = "235,243,250"
+  local vcol = PAL.value
   if not active then
-    vcol = "125,145,160"
-  elseif zone == 5 then
-    vcol = "255,190,190"
+    vcol = PAL.inactiveValue
+  elseif alarm then
+    vcol = PAL.alarmValue
   end
   setOpt("v" .. id, "FontColor", vcol)
-  setOpt("s" .. id, "FontColor", active and "170,196,214" or "115,135,150")
+  setOpt("s" .. id, "FontColor", active and PAL.subActive or PAL.subInactive)
 end
 
 local function updateCores()
   local avg = clamp(num("mCPU") or 0, 0, 100)
   local za = zoneOf(avg, T_LOAD)
+  local alarm = za >= PAL.alarmZone
   checkZone("CORES", za, avg)
   setOpt("bCORES", "Shape",
-    "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. tint(za, 0.16) ..
-    " | StrokeWidth 1 | Stroke Color " .. COL[za] .. ",200")
-  setOpt("vCORES", "FontColor", "235,243,250")
+    "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. tint(za, alarm and PAL.alarmMix or PAL.mix) ..
+    " | StrokeWidth 1 | Stroke Color " .. COL[za] .. (alarm and ",255" or ",200"))
+  setOpt("vCORES", "FontColor", PAL.value)
 
   local n = CFG.CoreN or 4
   local p = TILE_POS.CORES
@@ -277,7 +305,7 @@ local function updateCores()
     local key = (k == 1) and "Shape" or ("Shape" .. k)
     if k <= n then
       local rx = x0 + (k - 1) * (bw + CORE_GAP)
-      setOpt("cTrk", key, "Rectangle " .. rx .. ",0," .. bw .. ",28,1 | Fill Color 26,38,50")
+      setOpt("cTrk", key, "Rectangle " .. rx .. ",0," .. bw .. ",28,1 | Fill Color " .. PAL.track)
     else
       setOpt("cTrk", key, "Rectangle 0,0,0,0,0")
     end
@@ -553,7 +581,7 @@ local function redrawHist()
       local x = (p - 1) * 4
       local shape
       if pct <= 0 then
-        shape = "Rectangle " .. x .. "," .. (HIST_H - 1) .. ",3,1,0 | Fill Color 26,38,50"
+        shape = "Rectangle " .. x .. "," .. (HIST_H - 1) .. ",3,1,0 | Fill Color " .. PAL.track
       else
         local hp = math.floor(HIST_H * pct / 100 + 0.5)
         if hp < 1 then hp = 1 end
@@ -779,6 +807,35 @@ function Initialize()
   CFG.FanMaxRPM     = getNumVar("FanMaxRPM", 3000)
   CFG.PingHost      = getVar("PingHost", "1.1.1.1")
   CFG.ZonePulse     = getNumVar("ZonePulse", 1)
+  -- Theme palette (default / cyberpunk) comes from [Variables] of the active variant INI.
+  resetPalette()
+  local function parseRGB(s)
+    local r, g, b = tostring(s or ""):match("(%d+)%s*,%s*(%d+)%s*,%s*(%d+)")
+    if not r then return nil end
+    return { tonumber(r), tonumber(g), tonumber(b) }, r .. "," .. g .. "," .. b
+  end
+  for i = 1, 5 do
+    local c, s = parseRGB(getVar("ZoneCol" .. i, ""))
+    if c then ZCOL[i] = c; COL[i] = s end
+  end
+  local base = parseRGB(getVar("TileBase", ""))
+  if base then PAL.base = base end
+  local function setPalStr(var, key)
+    local v = getVar(var, "")
+    if v ~= "" then PAL[key] = v end
+  end
+  setPalStr("TileNeutralFill", "neutralFill")
+  setPalStr("TileNeutralStroke", "neutralStroke")
+  setPalStr("TileNeutralBar", "neutralBar")
+  setPalStr("TileTrack", "track")
+  setPalStr("TileValue", "value")
+  setPalStr("TileAlarmValue", "alarmValue")
+  setPalStr("TileInactiveValue", "inactiveValue")
+  setPalStr("TileSubActive", "subActive")
+  setPalStr("TileSubInactive", "subInactive")
+  PAL.alarmZone = math.floor(tonumber(getVar("AlarmZone", tostring(PAL.alarmZone))) or PAL.alarmZone)
+  PAL.mix = tonumber(getVar("TileTintMix", tostring(PAL.mix))) or PAL.mix
+  PAL.alarmMix = tonumber(getVar("TileAlarmMix", tostring(PAL.alarmMix))) or PAL.alarmMix
   oc = {}
   tick = 0
   dirty = false
