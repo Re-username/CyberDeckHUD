@@ -216,24 +216,34 @@ local function updateFx()
   SKIN:Bang("!SetVariable", "PanelFill", "0,0,0," .. (235 + math.random(0, 6)))
   if tick >= fxNextGlitchTick then
     local cols = { "44,201,255", "255,46,166", "255,255,255" }
-    -- 6 bars: random blocks, a full-width colored tear line and a bright white scan tear.
+    -- Randomized burst: 3..6 bars, optional wide tear line and bright white scan tear.
+    local n = math.random(3, 6)
+    local wide = math.random(1, 100) <= 65
+    local white = math.random(1, 100) <= 60
     for i = 1, 6 do
       local key = (i == 1) and "Shape" or ("Shape" .. i)
       local shape
-      if i == 6 then
-        local y = math.random(24, 436)
-        shape = "Rectangle 12," .. y .. ",296,2,0 | Fill Color 255,255,255," .. math.random(100, 170)
-      elseif i == 5 then
-        local y = math.random(16, 438)
-        local c = (math.random(1, 2) == 1) and "44,201,255" or "255,46,166"
-        shape = "Rectangle 6," .. y .. ",308,2,0 | Fill Color " .. c .. "," .. math.random(90, 150)
-      else
-        local w = math.random(40, 296)
-        local h = math.random(2, 5)
+      if i > n then
+        shape = "Rectangle 0,0,0,0,0 | StrokeWidth 0"
+      elseif i == 1 and white then
+        local w = math.random(120, 296)
+        local h = math.random(1, 3)
         local x = math.random(4, 316 - w)
-        local y = math.random(8, 454 - h)
+        local y = math.random(14, 448 - h)
+        shape = "Rectangle " .. x .. "," .. y .. "," .. w .. "," .. h .. ",0 | Fill Color 255,255,255," .. math.random(90, 180) .. " | StrokeWidth 0"
+      elseif i == 2 and wide then
+        local w = math.random(280, 310)
+        local x = math.random(2, 320 - w)
+        local y = math.random(14, 446)
         local c = cols[math.random(1, 3)]
-        shape = "Rectangle " .. x .. "," .. y .. "," .. w .. "," .. h .. ",0 | Fill Color " .. c .. "," .. math.random(80, 160)
+        shape = "Rectangle " .. x .. "," .. y .. "," .. w .. ",2,0 | Fill Color " .. c .. "," .. math.random(80, 150) .. " | StrokeWidth 0"
+      else
+        local w = math.random(24, 296)
+        local h = math.random(1, 5)
+        local x = math.random(4, 316 - w)
+        local y = math.random(14, 448 - h)
+        local c = cols[math.random(1, 3)]
+        shape = "Rectangle " .. x .. "," .. y .. "," .. w .. "," .. h .. ",0 | Fill Color " .. c .. "," .. math.random(70, 185) .. " | StrokeWidth 0"
       end
       setOpt("fxGlitch", key, shape)
     end
@@ -241,8 +251,8 @@ local function updateFx()
     -- value so every new glitch actually re-shows the meter.
     oc["fxGlitch.Hidden"] = nil
     setOpt("fxGlitch", "Hidden", "0")
-    SKIN:Bang("!CommandMeasure", "mFxAnim", "Execute 1")
-    fxNextGlitchTick = tick + math.random(5, 11)  -- next glitch in ~2.5..5.5 s
+    SKIN:Bang("!CommandMeasure", "mFxAnim", "Execute " .. math.random(1, 4))
+    fxNextGlitchTick = tick + math.random(3, 18)  -- scattered next burst in ~1.5..9 s
   end
 end
 
@@ -331,7 +341,7 @@ local function setTile(id, text, sub, pct, zone)
   end
 
   setOpt("b" .. id, "Shape", tileShape(fill, stroke))
-  setOpt("f" .. id, "Shape", "Rectangle 0,0," .. w .. ",2,1 | Fill Color " .. col)
+  setOpt("f" .. id, "Shape", "Rectangle 0,0," .. w .. ",2,1 | Fill Color " .. col .. " | StrokeWidth 0")
 
   local vcol = PAL.value
   if not active then
@@ -371,9 +381,9 @@ local function updateCores()
     local key = (k == 1) and "Shape" or ("Shape" .. k)
     if k <= n then
       local rx = x0 + (k - 1) * (bw + CORE_GAP)
-      setOpt("cTrk", key, "Rectangle " .. rx .. ",0," .. bw .. ",28,1 | Fill Color " .. PAL.track)
+      setOpt("cTrk", key, "Rectangle " .. rx .. ",0," .. bw .. ",28,1 | Fill Color " .. PAL.track .. " | StrokeWidth 0")
     else
-      setOpt("cTrk", key, "Rectangle 0,0,0,0,0")
+      setOpt("cTrk", key, "Rectangle 0,0,0,0,0 | StrokeWidth 0")
     end
   end
 
@@ -388,7 +398,7 @@ local function updateCores()
       setOpt(fil, "Hidden", "0")
       setOpt(fil, "X", tostring(bx))
       setOpt(fil, "Shape",
-        "Rectangle 0," .. (28 - h) .. "," .. bw .. "," .. h .. ",1 | Fill Color " .. COL[z])
+        "Rectangle 0," .. (28 - h) .. "," .. bw .. "," .. h .. ",1 | Fill Color " .. COL[z] .. " | StrokeWidth 0")
       setOpt(val, "Hidden", "0")
       setOpt(val, "X", tostring(bx + math.floor(bw / 2)))
       setOpt(val, "FontSize", tostring(fs))
@@ -647,12 +657,12 @@ local function redrawHist()
       local x = (p - 1) * 4
       local shape
       if pct <= 0 then
-        shape = "Rectangle " .. x .. "," .. (HIST_H - 1) .. ",3,1,0 | Fill Color " .. PAL.track
+        shape = "Rectangle " .. x .. "," .. (HIST_H - 1) .. ",3,1,0 | Fill Color " .. PAL.track .. " | StrokeWidth 0"
       else
         local hp = math.floor(HIST_H * pct / 100 + 0.5)
         if hp < 1 then hp = 1 end
         local z = zoneOf(pct, T_LOAD)
-        shape = "Rectangle " .. x .. "," .. (HIST_H - hp) .. ",3," .. hp .. ",0 | Fill Color " .. COL[z]
+        shape = "Rectangle " .. x .. "," .. (HIST_H - hp) .. ",3," .. hp .. ",0 | Fill Color " .. COL[z] .. " | StrokeWidth 0"
       end
       setOpt(h.meter, "Shape" .. p, shape)
     end
@@ -708,11 +718,11 @@ local function updateDrives()
       local bw = sw - 2
       if bw < 2 then bw = 2 end
       setOpt(trk, "X", tostring(sx + 1))
-      setOpt(trk, "Shape", "Rectangle 0,0," .. bw .. ",2,1 | Fill Color " .. PAL.driveTrack)
+      setOpt(trk, "Shape", "Rectangle 0,0," .. bw .. ",2,1 | Fill Color " .. PAL.driveTrack .. " | StrokeWidth 0")
       local fw = math.floor(bw * clamp(d.pct, 0, 100) / 100 + 0.5)
       if fw < 1 then fw = 1 end
       setOpt(fil, "X", tostring(sx + 1))
-      setOpt(fil, "Shape", "Rectangle 0,0," .. fw .. ",2,1 | Fill Color " .. COL[d.zone])
+      setOpt(fil, "Shape", "Rectangle 0,0," .. fw .. ",2,1 | Fill Color " .. COL[d.zone] .. " | StrokeWidth 0")
     else
       setOpt(ltr, "Hidden", "1"); setOpt(pct, "Hidden", "1"); setOpt(free, "Hidden", "1")
       setOpt(trk, "Hidden", "1"); setOpt(fil, "Hidden", "1")
@@ -907,7 +917,7 @@ function Initialize()
   PAL.flat = getVar("TileFlat", "0") == "1"
   if PAL.fx then math.randomseed(os.time()) end
   fxNoiseFlip = false
-  fxNextGlitchTick = 4 + math.random(0, 6)
+  fxNextGlitchTick = math.random(3, 12)
   oc = {}
   tick = 0
   dirty = false
