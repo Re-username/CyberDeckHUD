@@ -128,6 +128,8 @@ local topDone = false
 local topStartTick = -1000
 local topFetchedTick = -1000
 local lastWinRaw = nil
+local fxNoiseFlip = false
+local fxNextGlitchTick = 8
 local HIST_ORDER = {"CPU", "GPU", "RAM", "NET"}
 local hist = {
   CPU = { buf = {}, meter = "hsCPU", val = "hvCPU" },
@@ -201,6 +203,39 @@ local function applyPulse()
   SKIN:Bang("!CommandMeasure", "mPulseAnim", "Execute 1")
 end
 
+-- Cyberpunk FX: random noise frames (not sine), subtle panel alpha noise, occasional VHS glitch bars.
+local function updateFx()
+  if not PAL.fx then return end
+  fxNoiseFlip = not fxNoiseFlip
+  setOpt("fxNoiseA", "Hidden", fxNoiseFlip and "1" or "0")
+  setOpt("fxNoiseB", "Hidden", fxNoiseFlip and "0" or "1")
+  setOpt("fxNoiseA", "ImageTint", "255,255,255," .. math.random(150, 245))
+  setOpt("fxNoiseB", "ImageTint", "255,255,255," .. math.random(150, 245))
+  SKIN:Bang("!SetVariable", "PanelFill", "0,0,0," .. (235 + math.random(0, 6)))
+  if tick >= fxNextGlitchTick then
+    local cols = { "44,201,255", "255,46,166", "255,255,255" }
+    for i = 1, 4 do
+      local key = (i == 1) and "Shape" or ("Shape" .. i)
+      local shape
+      if i == 4 then
+        local y = math.random(16, 444)
+        shape = "Rectangle 12," .. y .. ",296,1,0 | Fill Color 255,255,255," .. math.random(45, 95)
+      else
+        local w = math.random(24, 296)
+        local h = math.random(1, 3)
+        local x = math.random(4, 316 - w)
+        local y = math.random(8, 454 - h)
+        local c = cols[math.random(1, 3)]
+        shape = "Rectangle " .. x .. "," .. y .. "," .. w .. "," .. h .. ",0 | Fill Color " .. c .. "," .. math.random(26, 78)
+      end
+      setOpt("fxGlitch", key, shape)
+    end
+    setOpt("fxGlitch", "Hidden", "0")
+    SKIN:Bang("!CommandMeasure", "mFxAnim", "Execute 1")
+    fxNextGlitchTick = tick + math.random(12, 22)  -- next glitch in ~6..11 s
+  end
+end
+
 local function num(name)
   local m = SKIN:GetMeasure(name)
   if not m then return nil end
@@ -240,6 +275,15 @@ end
 
 -- Standard tile: highlighted background + accent strip + bottom bar.
 -- zone == 0 / nil -> inactive: neutral dark tile, dim value, no bar.
+-- Cyberpunk tiles use chamfered Path shape; default theme keeps rounded Rectangle.
+local function tileShape(fill, stroke)
+  if PAL.fx then
+    return "Path TilePath | Fill Color " .. fill .. " | StrokeWidth 1 | Stroke Color " .. stroke
+  end
+  return "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. fill ..
+    " | StrokeWidth 1 | Stroke Color " .. stroke
+end
+
 local function setTile(id, text, sub, pct, zone)
   text = text or ""
   sub = sub or ""
@@ -264,9 +308,7 @@ local function setTile(id, text, sub, pct, zone)
     w = 0
   end
 
-  setOpt("b" .. id, "Shape",
-    "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. fill ..
-    " | StrokeWidth 1 | Stroke Color " .. stroke)
+  setOpt("b" .. id, "Shape", tileShape(fill, stroke))
   setOpt("f" .. id, "Shape", "Rectangle 0,0," .. w .. ",2,1 | Fill Color " .. col)
 
   local vcol = PAL.value
@@ -284,9 +326,7 @@ local function updateCores()
   local za = zoneOf(avg, T_LOAD)
   local alarm = za >= PAL.alarmZone
   checkZone("CORES", za, avg)
-  setOpt("bCORES", "Shape",
-    "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. tint(za, alarm and PAL.alarmMix or PAL.mix) ..
-    " | StrokeWidth 1 | Stroke Color " .. COL[za] .. (alarm and ",255" or ",200"))
+  setOpt("bCORES", "Shape", tileShape(tint(za, alarm and PAL.alarmMix or PAL.mix), COL[za] .. (alarm and ",255" or ",200")))
   setOpt("vCORES", "FontColor", PAL.value)
 
   local n = CFG.CoreN or 4
@@ -836,6 +876,10 @@ function Initialize()
   PAL.alarmZone = math.floor(tonumber(getVar("AlarmZone", tostring(PAL.alarmZone))) or PAL.alarmZone)
   PAL.mix = tonumber(getVar("TileTintMix", tostring(PAL.mix))) or PAL.mix
   PAL.alarmMix = tonumber(getVar("TileAlarmMix", tostring(PAL.alarmMix))) or PAL.alarmMix
+  PAL.fx = (getVar("UiTheme", "default") == "cyberpunk")
+  if PAL.fx then math.randomseed(os.time()) end
+  fxNoiseFlip = false
+  fxNextGlitchTick = 8 + math.random(0, 8)
   oc = {}
   tick = 0
   dirty = false
@@ -1149,6 +1193,9 @@ function Update(noSched)
 
   -- ActionTimer pulse for a tile whose zone just changed
   applyPulse()
+
+  -- Cyberpunk: noise flicker + occasional VHS glitch (once per normal tick, not on async Kick)
+  if not noSched then updateFx() end
 
   -- Redraw only when Lua actually changed something (native meters like the clock
   -- are repainted by Rainmeter itself).
