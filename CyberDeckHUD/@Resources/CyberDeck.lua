@@ -7,29 +7,31 @@
 --       fast topproc.exe per group + prefetch/10s cache for instant hover tooltip.
 
 local DEG = string.char(176)
--- Default ("default" variant) palette; overridden in Initialize from skin variables (cyberpunk theme).
+-- Dark graphite default palette; overridden in Initialize from skin variables (cyberpunk theme).
 local DEFAULT_ZCOL = {
-  {46,120,255},   -- 1 blue
-  {44,201,255},   -- 2 cyan
-  {55,224,58},    -- 3 green
-  {255,170,0},    -- 4 amber
-  {255,46,46},    -- 5 red
+  {138,180,248},  -- 1 soft blue
+  {111,199,193},  -- 2 soft teal
+  {143,209,139},  -- 3 soft green
+  {229,181,103},  -- 4 soft amber
+  {224,123,123},  -- 5 soft red
 }
-local DEFAULT_COL = {"46,120,255", "44,201,255", "55,224,58", "255,170,0", "255,46,46"}
+local DEFAULT_COL = {"138,180,248", "111,199,193", "143,209,139", "229,181,103", "224,123,123"}
 local DEFAULT_PAL = {
-  base = {13,19,26},
-  neutralFill = "13,19,26,236",
-  neutralStroke = "34,48,62,255",
-  neutralBar = "70,90,105",
-  track = "26,38,50",
-  value = "235,243,250",
-  alarmValue = "255,190,190",
-  inactiveValue = "125,145,160",
-  subActive = "170,196,214",
-  subInactive = "115,135,150",
+  base = {47,50,56},
+  neutralFill = "43,46,51,238",
+  neutralStroke = "60,64,71,255",
+  neutralBar = "112,118,128",
+  track = "62,66,74",
+  driveTrack = "62,66,74",
+  value = "230,232,236",
+  alarmValue = "240,168,168",
+  inactiveValue = "140,146,156",
+  subActive = "176,182,191",
+  subInactive = "126,132,142",
   alarmZone = 5,
-  mix = 0.16,
-  alarmMix = 0.24,
+  mix = 0,
+  alarmMix = 0,
+  flat = false,
 }
 local ZCOL = {}
 local COL = {}
@@ -214,25 +216,33 @@ local function updateFx()
   SKIN:Bang("!SetVariable", "PanelFill", "0,0,0," .. (235 + math.random(0, 6)))
   if tick >= fxNextGlitchTick then
     local cols = { "44,201,255", "255,46,166", "255,255,255" }
-    for i = 1, 4 do
+    -- 6 bars: random blocks, a full-width colored tear line and a bright white scan tear.
+    for i = 1, 6 do
       local key = (i == 1) and "Shape" or ("Shape" .. i)
       local shape
-      if i == 4 then
-        local y = math.random(16, 444)
-        shape = "Rectangle 12," .. y .. ",296,1,0 | Fill Color 255,255,255," .. math.random(45, 95)
+      if i == 6 then
+        local y = math.random(24, 436)
+        shape = "Rectangle 12," .. y .. ",296,2,0 | Fill Color 255,255,255," .. math.random(100, 170)
+      elseif i == 5 then
+        local y = math.random(16, 438)
+        local c = (math.random(1, 2) == 1) and "44,201,255" or "255,46,166"
+        shape = "Rectangle 6," .. y .. ",308,2,0 | Fill Color " .. c .. "," .. math.random(90, 150)
       else
-        local w = math.random(24, 296)
-        local h = math.random(1, 3)
+        local w = math.random(40, 296)
+        local h = math.random(2, 5)
         local x = math.random(4, 316 - w)
         local y = math.random(8, 454 - h)
         local c = cols[math.random(1, 3)]
-        shape = "Rectangle " .. x .. "," .. y .. "," .. w .. "," .. h .. ",0 | Fill Color " .. c .. "," .. math.random(26, 78)
+        shape = "Rectangle " .. x .. "," .. y .. "," .. w .. "," .. h .. ",0 | Fill Color " .. c .. "," .. math.random(80, 160)
       end
       setOpt("fxGlitch", key, shape)
     end
+    -- ActionTimer hides fxGlitch directly, bypassing setOpt's cache: clear the cached Hidden
+    -- value so every new glitch actually re-shows the meter.
+    oc["fxGlitch.Hidden"] = nil
     setOpt("fxGlitch", "Hidden", "0")
     SKIN:Bang("!CommandMeasure", "mFxAnim", "Execute 1")
-    fxNextGlitchTick = tick + math.random(12, 22)  -- next glitch in ~6..11 s
+    fxNextGlitchTick = tick + math.random(5, 11)  -- next glitch in ~2.5..5.5 s
   end
 end
 
@@ -273,14 +283,20 @@ end
 -- Tile helpers
 -- ---------------------------------------------------------------------------
 
--- Standard tile: highlighted background + accent strip + bottom bar.
--- zone == 0 / nil -> inactive: neutral dark tile, dim value, no bar.
--- Cyberpunk tiles use chamfered Path shape; default theme keeps rounded Rectangle.
+-- Active tile fill: plain white in the flat light default theme, tinted base otherwise.
+local function activeFill()
+  if PAL.flat then
+    return PAL.base[1] .. "," .. PAL.base[2] .. "," .. PAL.base[3] .. ",236"
+  end
+  return nil
+end
+
+-- Default theme uses rounded cards (radius 8); cyberpunk uses a chamfered Path shape.
 local function tileShape(fill, stroke)
   if PAL.fx then
     return "Path TilePath | Fill Color " .. fill .. " | StrokeWidth 1 | Stroke Color " .. stroke
   end
-  return "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. fill ..
+  return "Rectangle 0,0," .. TW .. "," .. TH .. ",8 | Fill Color " .. fill ..
     " | StrokeWidth 1 | Stroke Color " .. stroke
 end
 
@@ -296,9 +312,15 @@ local function setTile(id, text, sub, pct, zone)
   local alarm = active and zone >= PAL.alarmZone
   if active then
     col = COL[zone]
-    -- slightly stronger tint/border for alarm zones, regular for normal zones
-    fill = tint(zone, alarm and PAL.alarmMix or PAL.mix)
-    stroke = col .. (alarm and ",255" or ",200")
+    if PAL.flat then
+      -- simple neutral card: zone color only in the bottom bar / alarm value
+      fill = activeFill()
+      stroke = PAL.neutralStroke
+    else
+      -- slightly stronger tint/border for alarm zones, regular for normal zones
+      fill = tint(zone, alarm and PAL.alarmMix or PAL.mix)
+      stroke = col .. (alarm and ",255" or ",200")
+    end
     w = math.floor(BARW * clamp(pct or 0, 0, 100) / 100 + 0.5)
     if w < 0 then w = 0 end
   else
@@ -326,7 +348,11 @@ local function updateCores()
   local za = zoneOf(avg, T_LOAD)
   local alarm = za >= PAL.alarmZone
   checkZone("CORES", za, avg)
-  setOpt("bCORES", "Shape", tileShape(tint(za, alarm and PAL.alarmMix or PAL.mix), COL[za] .. (alarm and ",255" or ",200")))
+  if PAL.flat then
+    setOpt("bCORES", "Shape", tileShape(activeFill(), PAL.neutralStroke))
+  else
+    setOpt("bCORES", "Shape", tileShape(tint(za, alarm and PAL.alarmMix or PAL.mix), COL[za] .. (alarm and ",255" or ",200")))
+  end
   setOpt("vCORES", "FontColor", PAL.value)
 
   local n = CFG.CoreN or 4
@@ -682,7 +708,7 @@ local function updateDrives()
       local bw = sw - 2
       if bw < 2 then bw = 2 end
       setOpt(trk, "X", tostring(sx + 1))
-      setOpt(trk, "Shape", "Rectangle 0,0," .. bw .. ",2,1 | Fill Color 28,40,52")
+      setOpt(trk, "Shape", "Rectangle 0,0," .. bw .. ",2,1 | Fill Color " .. PAL.driveTrack)
       local fw = math.floor(bw * clamp(d.pct, 0, 100) / 100 + 0.5)
       if fw < 1 then fw = 1 end
       setOpt(fil, "X", tostring(sx + 1))
@@ -873,13 +899,15 @@ function Initialize()
   setPalStr("TileInactiveValue", "inactiveValue")
   setPalStr("TileSubActive", "subActive")
   setPalStr("TileSubInactive", "subInactive")
+  setPalStr("DriveTrack", "driveTrack")
   PAL.alarmZone = math.floor(tonumber(getVar("AlarmZone", tostring(PAL.alarmZone))) or PAL.alarmZone)
   PAL.mix = tonumber(getVar("TileTintMix", tostring(PAL.mix))) or PAL.mix
   PAL.alarmMix = tonumber(getVar("TileAlarmMix", tostring(PAL.alarmMix))) or PAL.alarmMix
   PAL.fx = (getVar("UiTheme", "default") == "cyberpunk")
+  PAL.flat = getVar("TileFlat", "0") == "1"
   if PAL.fx then math.randomseed(os.time()) end
   fxNoiseFlip = false
-  fxNextGlitchTick = 8 + math.random(0, 8)
+  fxNextGlitchTick = 4 + math.random(0, 6)
   oc = {}
   tick = 0
   dirty = false
@@ -1183,13 +1211,22 @@ function Update(noSched)
   -- Drives strip
   updateDrives()
 
-  -- Footer: data source status
-  local gpuSrc
-  if smi ~= nil then gpuSrc = "GPU SMI OK"
-  elseif arc ~= nil then gpuSrc = "GPU IGCL OK"
-  elseif winGpu ~= nil then gpuSrc = "GPU WDDM OK"
-  else gpuSrc = "GPU --" end
-  setOpt("tStatus", "Text", "SRC: RAINMETER | " .. gpuSrc)
+  -- Footer: data source status (plain labels in light default, compact SRC line in cyberpunk)
+  local statusText
+  if PAL.flat then
+    if smi ~= nil then statusText = "GPU: NVIDIA"
+    elseif arc ~= nil then statusText = "GPU: Intel Arc"
+    elseif winGpu ~= nil then statusText = "GPU: Windows"
+    else statusText = "GPU: n/a" end
+  else
+    local gpuSrc
+    if smi ~= nil then gpuSrc = "GPU SMI OK"
+    elseif arc ~= nil then gpuSrc = "GPU IGCL OK"
+    elseif winGpu ~= nil then gpuSrc = "GPU WDDM OK"
+    else gpuSrc = "GPU --" end
+    statusText = "SRC: RAINMETER | " .. gpuSrc
+  end
+  setOpt("tStatus", "Text", statusText)
 
   -- ActionTimer pulse for a tile whose zone just changed
   applyPulse()
