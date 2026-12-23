@@ -1,4 +1,4 @@
--- CyberDeck HUD v2.9 - controller (ASCII only)
+-- CyberDeck HUD v3.0 - controller (ASCII only)
 -- No HWiNFO: Rainmeter built-in measures, UsageMonitor, PingPlugin, nvidia-smi (RunCommand).
 -- Tiles are highlighted (fill + border) by their load zone.
 -- v2.4: 500 ms tick, async results applied immediately on FinishAction (Kick),
@@ -19,17 +19,17 @@ local T_LOAD = {20,45,70,90}
 local T_TEMP = {40,60,75,90}
 local T_PING = {20,50,100,150}
 
--- geometry (must match CyberDeck.ini): square tiles 68x68, panel 300x430
-local TW, TH = 68, 68
-local BARW = 54
+-- geometry (must match CyberDeck.ini): square tiles 72x72, panel 320x462
+local TW, TH = 72, 72
+local BARW = 56
 
 local LETTERS = {"C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z"}
 local MAXSLOTS = 8
-local SLOT_X0, SLOT_W, SLOT_GAP = 14, 270, 3
+local SLOT_X0, SLOT_W, SLOT_GAP = 17, 286, 4
 
 -- tile grid geometry (must match CyberDeck.ini) for the zone-change pulse and hover hotspots
-local COLS = {8, 80, 152, 224}
-local ROWS = {34, 107, 180, 253}
+local COLS = {10, 86, 162, 238}
+local ROWS = {36, 112, 188, 264}
 local TILE_POS = {
   CPU = {1, 1}, FRQ = {2, 1}, CORES = {3, 1}, IO = {4, 1},
   GPU = {1, 2}, GTMP = {2, 2}, GCLK = {3, 2}, GMEM = {4, 2},
@@ -245,7 +245,7 @@ local function updateCores()
     local h = math.floor(28 * v / 100 + 0.5)
     if h < 1 then h = 1 end
     setOpt("cFil" .. i, "Shape",
-      "Rectangle 0," .. (28 - h) .. ",11," .. h .. ",1 | Fill Color " .. COL[z])
+      "Rectangle 0," .. (28 - h) .. ",12," .. h .. ",1 | Fill Color " .. COL[z])
     setOpt("cVal" .. i, "Text", f0(v))
     setOpt("cVal" .. i, "FontColor", COL[z])
   end
@@ -475,25 +475,32 @@ local function updateDrives()
   end
   local n = #list
   if n > MAXSLOTS then n = MAXSLOTS end
-  local sw = 49
+  local sw = 56
   if n > 0 then
     sw = math.floor((SLOT_W - (n - 1) * SLOT_GAP) / n)
     if sw > 56 then sw = 56 end
   end
+  local used = 0
+  if n > 0 then used = n * sw + (n - 1) * SLOT_GAP end
+  local x0 = SLOT_X0 + math.floor((SLOT_W - used) / 2)
   for i = 1, MAXSLOTS do
     local ltr, pct, free, trk, fil = "dLtr" .. i, "dPct" .. i, "dFree" .. i, "dTrk" .. i, "dFil" .. i
     if i <= n then
       local d = list[i]
-      local sx = SLOT_X0 + (i - 1) * (sw + SLOT_GAP)
+      local sx = x0 + (i - 1) * (sw + SLOT_GAP)
       setOpt(ltr, "Hidden", "0"); setOpt(pct, "Hidden", "0"); setOpt(free, "Hidden", "0")
       setOpt(trk, "Hidden", "0"); setOpt(fil, "Hidden", "0")
       setOpt(ltr, "X", tostring(sx + 1))
-      setOpt(ltr, "Text", d.L .. ":")
+      setOpt(ltr, "Text", d.L)
       setOpt(pct, "X", tostring(sx + sw))
       setOpt(pct, "Text", f0(d.pct) .. "%")
       setOpt(pct, "FontColor", COL[d.zone])
       setOpt(free, "X", tostring(sx + 1))
-      setOpt(free, "Text", string.format("%.1fG", d.freeG))
+      if d.freeG >= 1000 then
+        setOpt(free, "Text", string.format("%.2fT", d.freeG / 1024))
+      else
+        setOpt(free, "Text", string.format("%.1fG", d.freeG))
+      end
       local bw = sw - 2
       if bw < 2 then bw = 2 end
       setOpt(trk, "X", tostring(sx + 1))
@@ -853,8 +860,8 @@ function Update(noSched)
   local h = math.floor((up % 86400) / 3600)
   local mi = math.floor((up % 3600) / 60)
   local upTxt
-  if d > 0 then upTxt = d .. "d " .. pad2(h) .. "h"
-  else upTxt = h .. "h " .. pad2(mi) .. "m" end
+  if d > 0 then upTxt = d .. "d" .. h .. "h"
+  else upTxt = h .. "h" .. pad2(mi) .. "m" end
   setTile("UP", upTxt, os.date("%d.%m %H:%M", os.time() - up), 0, 2)
 
   -- History sparklines: sample every 2 s (4 ticks), redraw bars; labels update on change
